@@ -11,17 +11,54 @@ import cv2
 import gradio as gr
 from gradio.themes import Size
 import numpy as np
+
+try:
+    import openvino  # Registers OpenVINO runtime DLL directories on Windows
+    import openvino.utils as _ov_utils
+    if hasattr(_ov_utils, "add_openvino_libs_to_path"):
+        _ov_utils.add_openvino_libs_to_path()
+except Exception:
+    pass
+
 import onnxruntime
 from tqdm import tqdm
 
 from Face.modules import FaceSwapper, free_memory
 from Face.modules.face_swapper import SWAPPER_CONFIGS
-from Face.modules.model_store import release_session
+from Face.modules.model_store import (
+    get_available_execution_provider_choices,
+    get_default_execution_provider_choices,
+    get_precision_mode_choices,
+    make_provider_cache_key,
+    release_session,
+    resolve_execution_providers,
+    set_execution_thread_count,
+)
 from Face.typing import Face
 from face_analyser import FaceAnalyser, clear_face_cache, preload_face_analyser
 from downloads import set_download_callback
 
 ALL_PIXEL_BOOST_OPTIONS = ["128x128", "256x256", "384x384", "512x512", "768x768", "1024x1024"]
+
+ALL_SWAPPER_MODELS = [
+    "alphaface_256",
+    "hyperswap_1a_256",
+    "inswapper_128_fp16",
+    "inswapper_128",
+    "hyperswap_1b_256",
+    "hyperswap_1c_256",
+    "simswap_256",
+    "simswap_512_unofficial",
+]
+
+
+def get_swapper_model_choices(selected_providers: Optional[List[str]] = None) -> List[str]:
+    """Hides inswapper_128_fp16 when an OpenVINO execution provider is active."""
+    selected = {str(p).strip().lower() for p in (selected_providers or []) if p}
+    uses_openvino = any(p.startswith("openvino") for p in selected)
+    if uses_openvino:
+        return [m for m in ALL_SWAPPER_MODELS if m != "inswapper_128_fp16"]
+    return list(ALL_SWAPPER_MODELS)
 
 
 def get_pixel_boost_choices(model_name: str) -> List[str]:
@@ -34,6 +71,31 @@ def get_pixel_boost_choices(model_name: str) -> List[str]:
 
 # Cached pipeline instance to avoid repeated object recreation
 _CACHED_PIPELINE: Dict[str, Any] = {}
+
+
+def get_hw_banner_text(selected_providers: Optional[List[str]], precision_mode: str = "ACCURACY") -> str:
+    resolved = resolve_execution_providers(selected_providers, precision_mode=precision_mode)
+    primary = resolved[0] if resolved else "CPUExecutionProvider"
+    if isinstance(primary, tuple):
+        opts = primary[1] if isinstance(primary[1], dict) else {}
+        dev = opts.get("device_type", "")
+        prec = opts.get("precision", "")
+        suffix = f"{dev} {prec}".strip()
+        label = f"{primary[0]} ({suffix})" if suffix else str(primary[0])
+    else:
+        label = str(primary)
+
+    if "CUDAExecutionProvider" in label:
+        return "⚡ GPU ACCELERATION: CUDA ACTIVE"
+    if "TensorrtExecutionProvider" in label:
+        return "⚡ GPU ACCELERATION: TENSORRT ACTIVE"
+    if "DmlExecutionProvider" in label:
+        return "⚡ GPU ACCELERATION: DIRECTML ACTIVE"
+    if "OpenVINOExecutionProvider" in label:
+        if "GPU" in label:
+            return f"⚡ GPU ACCELERATION: {label}"
+        return f"💻 CPU ACCELERATION: {label}"
+    return "💻 CPU INFERENCE MODE"
 
 # Process execution state: 'pending', 'processing', 'stopping'
 PROCESS_STATE: str = 'pending'
@@ -198,13 +260,18 @@ def _get_or_create_analyser(
     margin_bottom: int,
     margin_left: int,
     landmarker_model: str,
-    landmarker_score: float
+    landmarker_score: float,
+    providers: Optional[List[Any]] = None,
+    execution_thread_count: Optional[int] = None
 ) -> FaceAnalyser:
     global _CACHED_PIPELINE
     det_w, det_h = (int(x) for x in detector_size_str.split('x'))
     angles_tuple = tuple(int(a) for a in detector_angles) if detector_angles else (0,)
+    prov_cache_key = make_provider_cache_key(providers) if providers is not None else None
+    thread_count = int(execution_thread_count) if execution_thread_count else None
+    set_execution_thread_count(thread_count)
 
-    analyser_key = (detector_model, landmarker_model, det_w, det_h, angles_tuple)
+    analyser_key = (detector_model, landmarker_model, det_w, det_h, angles_tuple, prov_cache_key, thread_count)
     if _CACHED_PIPELINE.get('analyser_key') == analyser_key:
         analyser: FaceAnalyser = _CACHED_PIPELINE['analyser']
         analyser.detector_score = detector_score
@@ -218,7 +285,8 @@ def _get_or_create_analyser(
             detector_size=(det_w, det_h),
             detector_angles=list(angles_tuple),
             landmarker_model=landmarker_model,
-            landmarker_score=landmarker_score
+            landmarker_score=landmarker_score,
+            providers=providers
         )
         analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
         _CACHED_PIPELINE['analyser_key'] = analyser_key
@@ -249,9 +317,33 @@ def create_pipeline(
     mask_padding_left: int,
     occluder_model: str,
     mask_areas: Optional[List[str]] = None,
-    mask_regions: Optional[List[str]] = None
+    mask_regions: Optional[List[str]] = None,
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY"
 ) -> Tuple[FaceAnalyser, FaceSwapper]:
     global _CACHED_PIPELINE
+    providers = resolve_execution_providers(execution_providers, precision_mode=precision_mode)
+    # Pre-quantized / normalization-sensitive swapper models (e.g. inswapper_128_fp16, alphaface_256)
+    # overflow under forced OpenVINO GPU FP16; preserve native tensor precision via ACCURACY mode.
+    swapper_precision = precision_mode
+    if (
+        swapper_model.lower() in ("inswapper_128_fp16", "alphaface_256")
+        and (precision_mode or "").upper() == "FP16"
+        and any(isinstance(p, tuple) and p[0] == "OpenVINOExecutionProvider" and p[1].get("device_type") == "GPU" for p in providers)
+    ):
+        swapper_precision = "ACCURACY"
+        print(f"[SWAPPER] '{swapper_model}' overflows under forced OpenVINO GPU FP16; using 'ACCURACY' precision for swapper.")
+
+    swapper_providers = (
+        providers
+        if swapper_precision == precision_mode
+        else resolve_execution_providers(execution_providers, precision_mode=swapper_precision)
+    )
+    swapper_prov_cache_key = make_provider_cache_key(swapper_providers)
+    thread_count = int(execution_thread_count) if execution_thread_count else None
+    set_execution_thread_count(thread_count)
+
     analyser = _get_or_create_analyser(
         detector_model=detector_model,
         detector_size_str=detector_size_str,
@@ -262,10 +354,12 @@ def create_pipeline(
         margin_bottom=margin_bottom,
         margin_left=margin_left,
         landmarker_model=landmarker_model,
-        landmarker_score=landmarker_score
+        landmarker_score=landmarker_score,
+        providers=providers,
+        execution_thread_count=thread_count
     )
 
-    swapper_key = (swapper_model, pixel_boost)
+    swapper_key = (swapper_model, pixel_boost, swapper_prov_cache_key, thread_count)
     if _CACHED_PIPELINE.get('swapper_key') == swapper_key:
         swapper: FaceSwapper = _CACHED_PIPELINE['swapper']
         swapper.weight = swapper_weight
@@ -292,7 +386,8 @@ def create_pipeline(
             mask_blur=mask_blur,
             mask_padding=(mask_padding_top, mask_padding_right, mask_padding_bottom, mask_padding_left),
             mask_areas=mask_areas,
-            mask_regions=mask_regions
+            mask_regions=mask_regions,
+            providers=swapper_providers
         )
         _CACHED_PIPELINE['swapper_key'] = swapper_key
         _CACHED_PIPELINE['swapper'] = swapper
@@ -353,7 +448,10 @@ def update_reference_face_gallery(
     landmarker_score: float,
     face_selector_order: str,
     face_selector_position: int,
-    face_selector_mode: str = "reference"
+    face_selector_mode: str = "reference",
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY"
 ) -> Tuple[List[Tuple[np.ndarray, str]], str]:
     """Extracts detected faces from current target/frame for interactive visual selection."""
     if face_selector_mode != "reference":
@@ -378,6 +476,7 @@ def update_reference_face_gallery(
             if not ok or target_frame is None:
                 return [], "Failed to read target frame."
 
+        providers = resolve_execution_providers(execution_providers, precision_mode=precision_mode)
         analyser = _get_or_create_analyser(
             detector_model=detector_model,
             detector_size_str=detector_size_str,
@@ -388,7 +487,9 @@ def update_reference_face_gallery(
             margin_bottom=margin_bottom,
             margin_left=margin_left,
             landmarker_model=landmarker_model,
-            landmarker_score=landmarker_score
+            landmarker_score=landmarker_score,
+            providers=providers,
+            execution_thread_count=execution_thread_count
         )
 
         faces = analyser.get_many_faces([target_frame], extract_embedding=True)
@@ -455,7 +556,10 @@ def preview_swap_frame(
     occluder_model: str,
     mask_areas: List[str],
     mask_regions: List[str],
-    preview_mode: str = "default"
+    preview_mode: str = "default",
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY"
 ) -> np.ndarray:
     if not source_files or not target_file:
         return np.zeros((480, 640, 3), dtype=np.uint8)
@@ -488,7 +592,10 @@ def preview_swap_frame(
         mask_padding_left=mask_padding_left,
         occluder_model=occluder_model,
         mask_areas=mask_areas,
-        mask_regions=mask_regions
+        mask_regions=mask_regions,
+        execution_providers=execution_providers,
+        execution_thread_count=execution_thread_count,
+        precision_mode=precision_mode
     )
 
     source_face = get_source_face_from_paths(analyser, src_list)
@@ -584,6 +691,9 @@ def run_batch_swap(
     occluder_model: str,
     mask_areas: List[str],
     mask_regions: List[str],
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY",
     progress=gr.Progress(track_tqdm=True)
 ) -> Tuple[Optional[str], Optional[str], str]:
     start_process()
@@ -634,7 +744,10 @@ def run_batch_swap(
             mask_padding_left=mask_padding_left,
             occluder_model=occluder_model,
             mask_areas=mask_areas,
-            mask_regions=mask_regions
+            mask_regions=mask_regions,
+            execution_providers=execution_providers,
+            execution_thread_count=execution_thread_count,
+            precision_mode=precision_mode
         )
     finally:
         set_download_callback(None)
@@ -893,12 +1006,54 @@ def run_batch_swap(
 
 
 # -----------------------------------------
-# 5) FaceFusion Blue Theme & CSS Overrides
+# 5) Provider-Aware FaceFusion Theme & CSS Overrides
 # -----------------------------------------
-def get_facefusion_theme() -> gr.Theme:
-    """Blue-accent FaceFusion theme."""
+def get_theme_palette(selected_providers: Optional[List[str]] = None) -> Tuple[gr.themes.Color, str, str]:
+    """
+    Returns (gradio_primary_hue, primary_hex_600, primary_hex_700) for the active execution provider:
+      - CUDA / TensorRT: Green
+      - DirectX / DirectML: Orange
+      - OpenVINO / CPU: Blue
+    """
+    providers = selected_providers if selected_providers is not None else get_default_execution_provider_choices()
+    normalized = [str(p).strip().lower() for p in (providers or []) if p]
+
+    if any(p in ("cuda", "tensorrt") for p in normalized):
+        return gr.themes.colors.green, "#16a34a", "#15803d"
+    if any(p in ("directml", "directx") for p in normalized):
+        return gr.themes.colors.orange, "#ea580c", "#c2410c"
+    return gr.themes.colors.blue, "#2563eb", "#1d4ed8"
+
+
+def build_dynamic_theme_style(selected_providers: Optional[List[str]] = None) -> str:
+    """Builds inline <style> overrides for live accent updates when execution providers change."""
+    _, c600, c700 = get_theme_palette(selected_providers)
+    return (
+        "<style>"
+        f":root, :root:root:root:root {{"
+        f"--monoface-accent: {c600};"
+        f"--primary-600: {c600};"
+        f"--primary-700: {c700};"
+        f"--button-primary-background-fill: {c600};"
+        f"--button-primary-background-fill-dark: {c600};"
+        f"--button-primary-background-fill-hover: {c700};"
+        f"--button-primary-background-fill-hover-dark: {c700};"
+        f"--checkbox-background-color-selected: {c600};"
+        f"--checkbox-background-color-selected-dark: {c700};"
+        f"--checkbox-label-background-fill-selected: {c600};"
+        f"--checkbox-label-background-fill-selected-dark: {c600};"
+        f"--slider-color: {c600};"
+        f"--slider-color-dark: {c600};"
+        f"}}"
+        "</style>"
+    )
+
+
+def get_facefusion_theme(selected_providers: Optional[List[str]] = None) -> gr.Theme:
+    """Provider-aware FaceFusion theme (OpenVINO=Blue, DirectX=Orange, CUDA=Green)."""
+    primary_hue, _, _ = get_theme_palette(selected_providers)
     return gr.themes.Base(
-        primary_hue=gr.themes.colors.blue,
+        primary_hue=primary_hue,
         secondary_hue=gr.themes.Color(
             name='neutral',
             c50='#fafafa',
@@ -992,12 +1147,14 @@ def get_facefusion_theme() -> gr.Theme:
     )
 
 
-def get_facefusion_css() -> str:
+def get_facefusion_css(selected_providers: Optional[List[str]] = None) -> str:
+    _, c600, c700 = get_theme_palette(selected_providers)
+    accent_vars = f":root {{ --monoface-accent: {c600}; --primary-600: {c600}; --primary-700: {c700}; }}\n"
     local_css_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overrides.css")
     if os.path.exists(local_css_path):
         with open(local_css_path, "r", encoding="utf-8") as f:
-            return f.read()
-    return """
+            return accent_vars + f.read()
+    return accent_vars + """
     :root:root:root:root .gradio-container { overflow: unset; }
     :root:root:root:root main { max-width: 110em; }
     :root:root:root:root footer { display: none; }
@@ -1016,6 +1173,15 @@ def get_facefusion_head() -> str:
 
 
 with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
+    exec_provider_choices = get_available_execution_provider_choices()
+    default_exec_providers = get_default_execution_provider_choices()
+    default_precision_choices = get_precision_mode_choices(default_exec_providers)
+    default_precision_value = default_precision_choices[0]
+    cpu_cores = os.cpu_count() or 4
+    theme_style_html = gr.HTML(
+        value=build_dynamic_theme_style(default_exec_providers),
+        elem_classes=["monoface-theme-style"]
+    )
 
     # 3-Column Layout following FaceFusion architecture (scale=4, scale=4, scale=7)
     with gr.Row():
@@ -1028,24 +1194,13 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             # About Banner
             with gr.Group():
                 gr.Button(value="MonoFace Studio Pro", variant="primary")
-                active_providers = onnxruntime.get_available_providers()
-                hw_text = "⚡ GPU ACCELERATION: CUDA ACTIVE" if "CUDAExecutionProvider" in active_providers else "💻 CPU INFERENCE MODE"
-                gr.Button(value=hw_text, size="sm")
+                hw_banner = gr.Button(value=get_hw_banner_text(default_exec_providers, default_precision_value), size="sm")
 
             # Face Swapper Model Options
             with gr.Group():
                 swapper_model = gr.Dropdown(
                     label="FACE SWAPPER MODEL",
-                    choices=[
-                        "alphaface_256",
-                        "hyperswap_1a_256",
-                        "inswapper_128_fp16",
-                        "inswapper_128",
-                        "hyperswap_1b_256",
-                        "hyperswap_1c_256",
-                        "simswap_256",
-                        "simswap_512_unofficial"
-                    ],
+                    choices=get_swapper_model_choices(default_exec_providers),
                     value="hyperswap_1a_256"
                 )
                 pixel_boost = gr.Dropdown(
@@ -1059,6 +1214,26 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                     maximum=1.0,
                     value=0.5,
                     step=0.05
+                )
+
+            # Execution Providers Box (FaceFusion style)
+            with gr.Group():
+                execution_providers = gr.CheckboxGroup(
+                    label="EXECUTION PROVIDERS",
+                    choices=exec_provider_choices,
+                    value=default_exec_providers
+                )
+                precision_mode = gr.Dropdown(
+                    label="PRECISION MODE",
+                    choices=default_precision_choices,
+                    value=default_precision_value
+                )
+                execution_thread_count = gr.Slider(
+                    label="EXECUTION THREAD COUNT",
+                    minimum=1,
+                    maximum=max(32, cpu_cores),
+                    value=min(8, cpu_cores),
+                    step=1
                 )
 
             # Output Options
@@ -1313,6 +1488,41 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     # -------------------------------------------------------------
     # Dynamic Events & Callbacks
     # -------------------------------------------------------------
+    def on_execution_providers_change(
+        selected_providers: List[str],
+        current_precision: str,
+        current_swapper_model: str
+    ):
+        prec_choices = get_precision_mode_choices(selected_providers)
+        prec_value = current_precision if current_precision in prec_choices else prec_choices[0]
+        model_choices = get_swapper_model_choices(selected_providers)
+        if current_swapper_model == "inswapper_128_fp16" and "inswapper_128_fp16" not in model_choices:
+            model_value = "inswapper_128"
+        elif current_swapper_model in model_choices:
+            model_value = current_swapper_model
+        else:
+            model_value = "hyperswap_1a_256"
+        return (
+            gr.update(choices=prec_choices, value=prec_value),
+            gr.update(value=get_hw_banner_text(selected_providers, prec_value)),
+            gr.update(choices=model_choices, value=model_value),
+            build_dynamic_theme_style(selected_providers),
+        )
+
+    def on_precision_mode_change(selected_providers: List[str], current_precision: str):
+        return gr.update(value=get_hw_banner_text(selected_providers, current_precision))
+
+    execution_providers.change(
+        fn=on_execution_providers_change,
+        inputs=[execution_providers, precision_mode, swapper_model],
+        outputs=[precision_mode, hw_banner, swapper_model, theme_style_html]
+    )
+    precision_mode.change(
+        fn=on_precision_mode_change,
+        inputs=[execution_providers, precision_mode],
+        outputs=[hw_banner]
+    )
+
     def update_pixel_boost_options(model_name: str, current_pixel_boost: str):
         choices = get_pixel_boost_choices(model_name)
         value = current_pixel_boost if current_pixel_boost in choices else "none"
@@ -1374,7 +1584,10 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         landmarker_score,
         face_selector_order,
         face_selector_position,
-        face_selector_mode
+        face_selector_mode,
+        execution_providers,
+        execution_thread_count,
+        precision_mode
     ]
 
     def on_reference_gallery_select(evt: gr.SelectData):
@@ -1438,7 +1651,10 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         occluder_model,
         mask_areas,
         mask_regions,
-        preview_mode
+        preview_mode,
+        execution_providers,
+        execution_thread_count,
+        precision_mode
     ]
 
     # Manual preview refresh trigger (prevents Colab disconnects from heavy auto-refreshing)
@@ -1485,7 +1701,10 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         mask_padding_left,
         occluder_model,
         mask_areas,
-        mask_regions
+        mask_regions,
+        execution_providers,
+        execution_thread_count,
+        precision_mode
     ]
 
     def on_source_change(files):
@@ -1641,8 +1860,8 @@ if __name__ == "__main__":
     
     providers = onnxruntime.get_available_providers()
     print(f"[ONNX] Active ONNX Runtime Execution Providers: {providers}")
-    if "CUDAExecutionProvider" not in providers:
-        print("[WARNING] CUDAExecutionProvider not detected! Running on CPU. For 10-30x faster GPU inference, install: pip install onnxruntime-gpu")
+    if not any(p in providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "OpenVINOExecutionProvider")):
+        print("[WARNING] No hardware acceleration provider detected! Running on CPU. Use 'python install.py --cuda | --directx | --openvino' to enable acceleration.")
     
     print("[INIT] Preloading face analyser models (Detector, Landmarker, Fan 68/5, Recognizer)...")
     try:

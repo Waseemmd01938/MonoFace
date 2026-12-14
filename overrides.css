@@ -50,13 +50,13 @@
 :root:root:root:root input[type="range"]
 {
 	background: transparent;
-	accent-color: #2563eb !important;
+	accent-color: var(--monoface-accent, #2563eb) !important;
 }
 
 :root:root:root:root input[type="range"]::-moz-range-thumb,
 :root:root:root:root input[type="range"]::-webkit-slider-thumb
 {
-	background: #2563eb !important;
+	background: var(--monoface-accent, #2563eb) !important;
 	box-shadow: unset;
 	border-radius: 50%;
 	height: 1.125rem;
@@ -102,14 +102,14 @@
 
 :root:root:root:root .tab-container button.selected
 {
-	color: #2563eb !important;
-	border-color: #2563eb !important;
+	color: var(--monoface-accent, #2563eb) !important;
+	border-color: var(--monoface-accent, #2563eb) !important;
 }
 
 :root:root:root:root .toast-body
 {
 	background: white;
-	color: #2563eb !important;
+	color: var(--monoface-accent, #2563eb) !important;
 	border: unset;
 	border-radius: unset;
 }
@@ -117,7 +117,7 @@
 :root:root:root:root .dark .toast-body
 {
 	background: var(--neutral-900);
-	color: #2563eb !important;
+	color: var(--monoface-accent, #2563eb) !important;
 }
 
 :root:root:root:root .toast-icon,
@@ -135,6 +135,7 @@
 
 :root:root:root:root .slider_input_container > span,
 :root:root:root:root .feather-upload,
+:root:root:root:root .monoface-theme-style,
 :root:root:root:root footer
 {
 	display: none;

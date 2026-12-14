@@ -7,31 +7,172 @@ and cache deallocation helpers.
 from typing import Any, Dict, List, Optional, Tuple
 import gc
 import os
+
+try:
+    import openvino  # Registers OpenVINO runtime DLL directories on Windows
+    import openvino.utils as _ov_utils
+    if hasattr(_ov_utils, 'add_openvino_libs_to_path'):
+        _ov_utils.add_openvino_libs_to_path()
+except Exception:
+    pass
+
 import onnxruntime
 
-# Global session cache: (model_path, providers_tuple) -> InferenceSession
-_SESSION_CACHE: Dict[Tuple[str, Tuple[str, ...]], onnxruntime.InferenceSession] = {}
+# Global session cache: (model_path, providers_cache_key) -> InferenceSession
+_SESSION_CACHE: Dict[Tuple[str, Tuple[Any, ...]], onnxruntime.InferenceSession] = {}
 
 
-_VERIFIED_PROVIDERS: Optional[List[str]] = None
+_VERIFIED_PROVIDERS: Optional[List[Any]] = None
+_EXECUTION_THREAD_COUNT: Optional[int] = None
 
 
-def get_default_providers() -> List[str]:
+def set_execution_thread_count(thread_count: Optional[int]) -> None:
+    """Sets the global intra-op thread count applied to newly created ONNX sessions."""
+    global _EXECUTION_THREAD_COUNT
+    if thread_count is None:
+        _EXECUTION_THREAD_COUNT = None
+    else:
+        _EXECUTION_THREAD_COUNT = max(1, int(thread_count))
+
+
+def get_execution_thread_count() -> Optional[int]:
+    """Returns the currently configured intra-op thread count."""
+    return _EXECUTION_THREAD_COUNT
+
+
+def _build_openvino_options(device_spec: str, precision_mode: Optional[str] = None) -> Dict[str, str]:
+    """Builds non-deprecated OpenVINO EP options from device_type and precision_mode."""
+    spec = (device_spec or 'CPU').upper()
+    prec = (precision_mode or '').upper()
+
+    if spec in ('GPU', 'GPU_FP16', 'GPU_FP32'):
+        if prec not in {'FP16', 'FP32', 'ACCURACY'}:
+            prec = 'FP32' if spec == 'GPU_FP32' else 'FP16'
+        return {'device_type': 'GPU', 'precision': prec}
+
+    # OpenVINO CPU only supports FP32 and ACCURACY
+    if prec not in {'FP32', 'ACCURACY'}:
+        prec = 'FP32'
+    return {'device_type': 'CPU', 'precision': prec}
+
+
+def get_precision_mode_choices(selected_providers: Optional[List[str]] = None) -> List[str]:
+    """Returns valid precision mode choices for the selected execution providers (ACCURACY first as safest default)."""
+    selected = {str(p).strip().lower() for p in (selected_providers or []) if p}
+    if 'openvino-cpu' in selected and 'openvino-gpu' not in selected:
+        return ['ACCURACY', 'FP32']
+    return ['ACCURACY', 'FP16', 'FP32']
+
+
+def get_available_execution_provider_choices() -> List[str]:
+    """Returns FaceFusion-style lowercase execution provider choices detected in ONNX Runtime."""
+    available = onnxruntime.get_available_providers()
+    choices: List[str] = []
+    if 'CUDAExecutionProvider' in available:
+        choices.append('cuda')
+    if 'TensorrtExecutionProvider' in available:
+        choices.append('tensorrt')
+    if 'DmlExecutionProvider' in available:
+        choices.append('directml')
+    if 'OpenVINOExecutionProvider' in available:
+        choices.extend(['openvino-gpu', 'openvino-cpu'])
+    if 'CPUExecutionProvider' in available or not choices:
+        choices.append('cpu')
+    return choices
+
+
+def get_default_execution_provider_choices() -> List[str]:
+    """Returns default selected execution provider choice(s) based on available hardware."""
+    choices = get_available_execution_provider_choices()
+    for preferred in ('cuda', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu'):
+        if preferred in choices:
+            return [preferred]
+    return ['cpu']
+
+
+def get_default_providers() -> List[Any]:
     """Returns verified and working execution providers in priority order."""
     global _VERIFIED_PROVIDERS
     if _VERIFIED_PROVIDERS is not None:
         return _VERIFIED_PROVIDERS
 
     available = onnxruntime.get_available_providers()
-    providers: List[str] = []
+    providers: List[Any] = []
 
     if 'CUDAExecutionProvider' in available:
         providers.append('CUDAExecutionProvider')
+    elif 'DmlExecutionProvider' in available:
+        providers.append('DmlExecutionProvider')
+    elif 'OpenVINOExecutionProvider' in available:
+        providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', 'ACCURACY')))
+
     if 'CPUExecutionProvider' in available or not providers:
         providers.append('CPUExecutionProvider')
 
     _VERIFIED_PROVIDERS = providers
     return _VERIFIED_PROVIDERS
+
+
+def resolve_execution_providers(
+    selected_providers: Optional[List[str]] = None,
+    precision_mode: str = 'ACCURACY'
+) -> List[Any]:
+    """
+    Resolves ONNX Runtime execution providers from UI Execution Providers checkboxes
+    ('cuda', 'tensorrt', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu') and precision_mode.
+    """
+    available = onnxruntime.get_available_providers()
+    selected = [str(p).strip().lower() for p in (selected_providers or []) if p]
+    if not selected:
+        selected = ['cpu']
+
+    providers: List[Any] = []
+    has_ov_already = False
+
+    for choice in selected:
+        if choice == 'cuda' and 'CUDAExecutionProvider' in available:
+            providers.append('CUDAExecutionProvider')
+        elif choice == 'tensorrt' and 'TensorrtExecutionProvider' in available:
+            providers.append('TensorrtExecutionProvider')
+        elif choice == 'directml' and 'DmlExecutionProvider' in available:
+            providers.append('DmlExecutionProvider')
+        elif choice in ('openvino-gpu', 'openvino') and 'OpenVINOExecutionProvider' in available and not has_ov_already:
+            providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', precision_mode)))
+            has_ov_already = True
+        elif choice == 'openvino-cpu' and 'OpenVINOExecutionProvider' in available and not has_ov_already:
+            providers.append(('OpenVINOExecutionProvider', _build_openvino_options('CPU', precision_mode)))
+            has_ov_already = True
+        elif choice == 'gpu':
+            if 'CUDAExecutionProvider' in available:
+                providers.append('CUDAExecutionProvider')
+            if 'DmlExecutionProvider' in available:
+                providers.append('DmlExecutionProvider')
+            if 'OpenVINOExecutionProvider' in available and not has_ov_already:
+                providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', precision_mode)))
+                has_ov_already = True
+        elif choice == 'cpu' and 'CPUExecutionProvider' in available:
+            if 'CPUExecutionProvider' not in providers:
+                providers.append('CPUExecutionProvider')
+
+    if not providers:
+        providers.append('CPUExecutionProvider')
+    elif 'CPUExecutionProvider' in available and 'CPUExecutionProvider' not in providers:
+        # Ensure ORT always has CPU fallback for unsupported ops
+        providers.append('CPUExecutionProvider')
+
+    return providers
+
+
+def make_provider_cache_key(prov_list: List[Any]) -> Tuple[Any, ...]:
+    """Converts a provider list (including dict options) into a hashable cache key."""
+    key_parts: List[Any] = []
+    for p in prov_list:
+        if isinstance(p, tuple) and len(p) == 2 and isinstance(p[1], dict):
+            opts_tuple = tuple(sorted((str(k), str(v)) for k, v in p[1].items()))
+            key_parts.append((str(p[0]), opts_tuple))
+        else:
+            key_parts.append(str(p))
+    return tuple(key_parts)
 
 
 CUDA_PROVIDER_OPTIONS = {
@@ -43,19 +184,25 @@ CUDA_PROVIDER_OPTIONS = {
 
 
 
-def create_optimized_session_options() -> onnxruntime.SessionOptions:
+def create_optimized_session_options(
+    use_dml: bool = False,
+    thread_count: Optional[int] = None
+) -> onnxruntime.SessionOptions:
     """Creates ONNX Runtime SessionOptions configured for optimal memory and speed."""
     opts = onnxruntime.SessionOptions()
     opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
-    opts.enable_mem_pattern = True
+    opts.enable_mem_pattern = not use_dml
     opts.enable_cpu_mem_arena = True
+    effective_threads = thread_count if thread_count is not None else _EXECUTION_THREAD_COUNT
+    if effective_threads is not None and effective_threads > 0:
+        opts.intra_op_num_threads = int(effective_threads)
     opts.log_severity_level = 3  # Suppress internal memcpy/graph warnings
     return opts
 
 
-def _format_providers(prov_list: List[str]) -> List[Any]:
-    """Formats provider list with high-performance CUDA provider options."""
+def _format_providers(prov_list: List[Any]) -> List[Any]:
+    """Formats provider list with provider-specific options."""
     formatted = []
     for p in prov_list:
         if p == 'CUDAExecutionProvider':
@@ -67,34 +214,42 @@ def _format_providers(prov_list: List[str]) -> List[Any]:
 
 def get_inference_session(
     model_path: str,
-    providers: Optional[List[str]] = None,
+    providers: Optional[List[Any]] = None,
     session_options: Optional[onnxruntime.SessionOptions] = None
 ) -> onnxruntime.InferenceSession:
     """
     Retrieves a cached InferenceSession or creates and registers a new one.
     Prevents redundant model re-instantiation and memory bloat.
-    Gracefully falls back to CPU if GPU providers lack system CUDA shared libraries.
+    Gracefully falls back to CPU if GPU providers lack runtime libraries or drivers.
     """
     global _VERIFIED_PROVIDERS
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"Model file not found at: {model_path}")
 
     prov_list = providers if providers is not None else get_default_providers()
-    prov_key = tuple(prov_list)
-    cache_key = (os.path.abspath(model_path), prov_key)
+    prov_key = make_provider_cache_key(prov_list)
+    thread_key = _EXECUTION_THREAD_COUNT if session_options is None else None
+    cache_key = (os.path.abspath(model_path), prov_key, thread_key)
 
     if cache_key in _SESSION_CACHE:
         return _SESSION_CACHE[cache_key]
 
-    opts = session_options or create_optimized_session_options()
+    has_dml = any(p == 'DmlExecutionProvider' or (isinstance(p, tuple) and p[0] == 'DmlExecutionProvider') for p in prov_list)
+    opts = session_options or create_optimized_session_options(use_dml=has_dml)
     formatted_providers = _format_providers(prov_list)
 
     try:
         session = onnxruntime.InferenceSession(model_path, sess_options=opts, providers=formatted_providers)
     except Exception as e:
-        # If CUDA library failed to load (e.g. missing libcublasLt or CUDA mismatch), fallback to CPU
-        if 'CUDAExecutionProvider' in prov_list:
-            _VERIFIED_PROVIDERS = ['CPUExecutionProvider']
+        # Fallback to CPU if hardware provider initialization fails (CUDA/DML/OpenVINO GPU)
+        has_accel = any(
+            (p in {'CUDAExecutionProvider', 'DmlExecutionProvider', 'OpenVINOExecutionProvider'})
+            or (isinstance(p, tuple) and p[0] in {'CUDAExecutionProvider', 'DmlExecutionProvider', 'OpenVINOExecutionProvider'})
+            for p in prov_list
+        )
+        if has_accel:
+            if providers is None:
+                _VERIFIED_PROVIDERS = ['CPUExecutionProvider']
             session = onnxruntime.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
         else:
             raise e
