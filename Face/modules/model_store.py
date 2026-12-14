@@ -105,6 +105,18 @@ def get_inference_session(
 
 
 
+def release_session(model_path: Optional[str]) -> None:
+    """Releases cached ONNX sessions for a specific model path to free RAM/VRAM."""
+    if not model_path:
+        return
+    target_path = os.path.abspath(model_path)
+    keys_to_remove = [k for k in _SESSION_CACHE if k[0] == target_path]
+    if keys_to_remove:
+        for k in keys_to_remove:
+            _SESSION_CACHE.pop(k, None)
+        gc.collect()
+
+
 def clear_session_cache() -> None:
     """Clears all cached ONNX sessions and frees allocated memory."""
     global _SESSION_CACHE

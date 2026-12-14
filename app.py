@@ -15,9 +15,22 @@ import onnxruntime
 from tqdm import tqdm
 
 from Face.modules import FaceSwapper, free_memory
+from Face.modules.face_swapper import SWAPPER_CONFIGS
+from Face.modules.model_store import release_session
 from Face.typing import Face
 from face_analyser import FaceAnalyser, clear_face_cache, preload_face_analyser
 from downloads import set_download_callback
+
+ALL_PIXEL_BOOST_OPTIONS = ["128x128", "256x256", "384x384", "512x512", "768x768", "1024x1024"]
+
+
+def get_pixel_boost_choices(model_name: str) -> List[str]:
+    """Returns valid pixel boost choices larger than the swapper model's native resolution."""
+    cfg = SWAPPER_CONFIGS.get(model_name.lower(), {})
+    model_dim = cfg.get('size', (128, 128))[0]
+    filtered = [opt for opt in ALL_PIXEL_BOOST_OPTIONS if int(opt.split('x')[0]) > model_dim]
+    return ["none"] + filtered
+
 
 # Cached pipeline instance to avoid repeated object recreation
 _CACHED_PIPELINE: Dict[str, Any] = {}
@@ -175,6 +188,45 @@ def frames_to_video_ffmpeg(
 # -----------------------------------------
 # 2) Pipeline Instantiation Helper
 # -----------------------------------------
+def _get_or_create_analyser(
+    detector_model: str,
+    detector_size_str: str,
+    detector_score: float,
+    detector_angles: List[int],
+    margin_top: int,
+    margin_right: int,
+    margin_bottom: int,
+    margin_left: int,
+    landmarker_model: str,
+    landmarker_score: float
+) -> FaceAnalyser:
+    global _CACHED_PIPELINE
+    det_w, det_h = (int(x) for x in detector_size_str.split('x'))
+    angles_tuple = tuple(int(a) for a in detector_angles) if detector_angles else (0,)
+
+    analyser_key = (detector_model, landmarker_model, det_w, det_h, angles_tuple)
+    if _CACHED_PIPELINE.get('analyser_key') == analyser_key:
+        analyser: FaceAnalyser = _CACHED_PIPELINE['analyser']
+        analyser.detector_score = detector_score
+        analyser.detector.score_threshold = detector_score
+        analyser.landmarker_score = landmarker_score
+        analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
+    else:
+        analyser = FaceAnalyser(
+            detector_model=detector_model,
+            detector_score=detector_score,
+            detector_size=(det_w, det_h),
+            detector_angles=list(angles_tuple),
+            landmarker_model=landmarker_model,
+            landmarker_score=landmarker_score
+        )
+        analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
+        _CACHED_PIPELINE['analyser_key'] = analyser_key
+        _CACHED_PIPELINE['analyser'] = analyser
+
+    return analyser
+
+
 def create_pipeline(
     swapper_model: str,
     swapper_weight: float,
@@ -200,28 +252,18 @@ def create_pipeline(
     mask_regions: Optional[List[str]] = None
 ) -> Tuple[FaceAnalyser, FaceSwapper]:
     global _CACHED_PIPELINE
-    det_w, det_h = (int(x) for x in detector_size_str.split('x'))
-    angles_tuple = tuple(int(a) for a in detector_angles) if detector_angles else (0,)
-
-    analyser_key = (detector_model, landmarker_model, det_w, det_h, angles_tuple)
-    if _CACHED_PIPELINE.get('analyser_key') == analyser_key:
-        analyser: FaceAnalyser = _CACHED_PIPELINE['analyser']
-        analyser.detector_score = detector_score
-        analyser.detector.score_threshold = detector_score
-        analyser.landmarker_score = landmarker_score
-        analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
-    else:
-        analyser = FaceAnalyser(
-            detector_model=detector_model,
-            detector_score=detector_score,
-            detector_size=(det_w, det_h),
-            detector_angles=list(angles_tuple),
-            landmarker_model=landmarker_model,
-            landmarker_score=landmarker_score
-        )
-        analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
-        _CACHED_PIPELINE['analyser_key'] = analyser_key
-        _CACHED_PIPELINE['analyser'] = analyser
+    analyser = _get_or_create_analyser(
+        detector_model=detector_model,
+        detector_size_str=detector_size_str,
+        detector_score=detector_score,
+        detector_angles=detector_angles,
+        margin_top=margin_top,
+        margin_right=margin_right,
+        margin_bottom=margin_bottom,
+        margin_left=margin_left,
+        landmarker_model=landmarker_model,
+        landmarker_score=landmarker_score
+    )
 
     swapper_key = (swapper_model, pixel_boost)
     if _CACHED_PIPELINE.get('swapper_key') == swapper_key:
@@ -233,6 +275,15 @@ def create_pipeline(
         swapper.mask_areas = mask_areas
         swapper.mask_regions = mask_regions
     else:
+        old_swapper: Optional[FaceSwapper] = _CACHED_PIPELINE.get('swapper')
+        if old_swapper is not None and old_swapper.model_name != swapper_model.lower():
+            old_model_file = getattr(old_swapper, 'model_file', None)
+            _CACHED_PIPELINE.pop('swapper', None)
+            _CACHED_PIPELINE.pop('swapper_key', None)
+            del old_swapper
+            release_session(old_model_file)
+            free_memory()
+
         swapper = FaceSwapper(
             model_name=swapper_model,
             weight=swapper_weight,
@@ -301,9 +352,13 @@ def update_reference_face_gallery(
     landmarker_model: str,
     landmarker_score: float,
     face_selector_order: str,
-    face_selector_position: int
+    face_selector_position: int,
+    face_selector_mode: str = "reference"
 ) -> Tuple[List[Tuple[np.ndarray, str]], str]:
     """Extracts detected faces from current target/frame for interactive visual selection."""
+    if face_selector_mode != "reference":
+        return gr.update(), gr.update()
+
     if not target_file:
         return [], "Upload a target image or video to inspect detected faces."
 
@@ -323,16 +378,18 @@ def update_reference_face_gallery(
             if not ok or target_frame is None:
                 return [], "Failed to read target frame."
 
-        det_w, det_h = (int(x) for x in detector_size_str.split('x'))
-        analyser = FaceAnalyser(
+        analyser = _get_or_create_analyser(
             detector_model=detector_model,
+            detector_size_str=detector_size_str,
             detector_score=detector_score,
-            detector_size=(det_w, det_h),
-            detector_angles=[int(a) for a in detector_angles] if detector_angles else [0],
+            detector_angles=detector_angles,
+            margin_top=margin_top,
+            margin_right=margin_right,
+            margin_bottom=margin_bottom,
+            margin_left=margin_left,
             landmarker_model=landmarker_model,
             landmarker_score=landmarker_score
         )
-        analyser.detector.margin = (margin_top, margin_right, margin_bottom, margin_left)
 
         faces = analyser.get_many_faces([target_frame], extract_embedding=True)
         if not faces:
@@ -353,6 +410,16 @@ def update_reference_face_gallery(
         return gallery_items, status
     except Exception as e:
         return [], f"Face detection error: {str(e)}"
+
+
+def _resize_preview_frame(rgb_frame: np.ndarray, max_dim: int = 1280) -> np.ndarray:
+    """Downscales large preview frames before Gradio serialization to prevent Colab tunnel timeouts."""
+    h, w = rgb_frame.shape[:2]
+    largest = max(h, w)
+    if largest <= max_dim:
+        return rgb_frame
+    scale = max_dim / float(largest)
+    return cv2.resize(rgb_frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
 
 # -----------------------------------------
@@ -472,9 +539,9 @@ def preview_swap_frame(
 
     if preview_mode == "side-by-side":
         combined = np.hstack([target_frame, result_frame])
-        return cv2.cvtColor(combined, cv2.COLOR_BGR2RGB)
+        return _resize_preview_frame(cv2.cvtColor(combined, cv2.COLOR_BGR2RGB))
 
-    return cv2.cvtColor(result_frame, cv2.COLOR_BGR2RGB)
+    return _resize_preview_frame(cv2.cvtColor(result_frame, cv2.COLOR_BGR2RGB))
 
 
 # -----------------------------------------
@@ -648,7 +715,7 @@ def run_batch_swap(
         print(f"[PROCESS] Processing to image succeeded: '{out_basename}' in {elapsed:.2f} seconds")
         dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
         log_text = dl_prefix + f"Processing to image succeeded in {elapsed:.2f} seconds.\nSaved: {out_basename}"
-        return out_img_path, None, log_text
+        return gr.update(value=out_img_path, visible=True), gr.update(value=None, visible=False), log_text
 
     # ------------------
     # Video Target Mode
@@ -711,8 +778,9 @@ def run_batch_swap(
 
     need_embeddings = (face_selector_mode == 'reference')
 
-    # Terminal progress bar using tqdm
-    with tqdm(total=total_frames, desc="Processing", unit="frame", ascii=" =", file=sys.stdout, dynamic_ncols=True, mininterval=0.1) as pbar:
+    # Terminal progress bar using tqdm (throttled to avoid flooding Colab stdout / Gradio SSE)
+    last_progress_time = 0.0
+    with tqdm(total=total_frames, desc="Processing", unit="frame", ascii=" =", file=sys.stdout, dynamic_ncols=True, mininterval=1.0) as pbar:
         for idx, frame_path in enumerate(frame_files):
             # Check cancellation signal on every frame
             if is_stopping():
@@ -753,9 +821,10 @@ def run_batch_swap(
             out_name = os.path.basename(frame_path)
             cv2.imwrite(os.path.join(swapped_dir, out_name), frame)
             pbar.update(1)
-            sys.stdout.flush()
 
-            if idx % 2 == 0 or idx == total_frames - 1:
+            now = time.monotonic()
+            if (now - last_progress_time) >= 0.5 or idx == total_frames - 1:
+                last_progress_time = now
                 elapsed = time.time() - start_time
                 current_fps = (idx + 1) / max(elapsed, 0.001)
                 ratio = (idx + 1) / total_frames
@@ -820,39 +889,11 @@ def run_batch_swap(
     dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
     log_text = dl_prefix + f"Processing to video succeeded in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)\nSaved: {out_vid_name}"
 
-    return None, final_video, log_text
+    return gr.update(value=None, visible=False), gr.update(value=final_video, visible=True), log_text
 
 
 # -----------------------------------------
-# 5) UI Target Info Handlers
-# -----------------------------------------
-def on_target_change(target_file: Optional[str]):
-    if not target_file:
-        return (
-            gr.update(visible=True),
-            gr.update(visible=True),
-            gr.update(maximum=100, value=0),
-            gr.update(maximum=100, value=0)
-        )
-    _, ext = safe_filename(target_file)
-    if ext in VIDEO_EXTS:
-        total_frames, fps, _, _ = get_video_info(target_file)
-        return (
-            gr.update(visible=False),
-            gr.update(visible=True),
-            gr.update(maximum=max(total_frames - 1, 1), value=0),
-            gr.update(maximum=max(total_frames - 1, 1), value=max(total_frames - 1, 1))
-        )
-    return (
-        gr.update(visible=True),
-        gr.update(visible=False),
-        gr.update(maximum=1, value=0),
-        gr.update(maximum=1, value=1)
-    )
-
-
-# -----------------------------------------
-# 6) FaceFusion Blue Theme & CSS Overrides
+# 5) FaceFusion Blue Theme & CSS Overrides
 # -----------------------------------------
 def get_facefusion_theme() -> gr.Theme:
     """Blue-accent FaceFusion theme."""
@@ -985,14 +1026,14 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         with gr.Column(scale=4):
             
             # About Banner
-            with gr.Blocks():
+            with gr.Group():
                 gr.Button(value="MonoFace Studio Pro", variant="primary")
                 active_providers = onnxruntime.get_available_providers()
                 hw_text = "⚡ GPU ACCELERATION: CUDA ACTIVE" if "CUDAExecutionProvider" in active_providers else "💻 CPU INFERENCE MODE"
                 gr.Button(value=hw_text, size="sm")
 
             # Face Swapper Model Options
-            with gr.Blocks():
+            with gr.Group():
                 swapper_model = gr.Dropdown(
                     label="FACE SWAPPER MODEL",
                     choices=[
@@ -1009,8 +1050,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
                 pixel_boost = gr.Dropdown(
                     label="FACE SWAPPER PIXEL BOOST",
-                    choices=["none", "128x128", "256x256", "384x384", "512x512", "768x768", "1024x1024"],
-                    value="256x256"
+                    choices=get_pixel_boost_choices("hyperswap_1a_256"),
+                    value="none"
                 )
                 swapper_weight = gr.Slider(
                     label="FACE SWAPPER WEIGHT",
@@ -1021,7 +1062,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Output Options
-            with gr.Blocks():
+            with gr.Group():
                 output_video_encoder = gr.Dropdown(
                     label="OUTPUT VIDEO ENCODER",
                     choices=["libx264", "libx265", "h264_nvenc", "hevc_nvenc"],
@@ -1057,7 +1098,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         with gr.Column(scale=4):
             
             # Source Box
-            with gr.Blocks():
+            with gr.Group():
                 src_files = gr.File(
                     label="SOURCE",
                     file_count="multiple",
@@ -1071,7 +1112,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Target Box
-            with gr.Blocks():
+            with gr.Group():
                 tgt_file = gr.File(
                     label="TARGET",
                     file_count="single",
@@ -1090,12 +1131,12 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Output Box
-            with gr.Blocks():
+            with gr.Group():
                 out_image = gr.Image(label="OUTPUT", visible=True)
                 out_video = gr.Video(label="OUTPUT", visible=False)
 
             # Terminal Box
-            with gr.Blocks():
+            with gr.Group():
                 status_box = gr.Textbox(
                     label="TERMINAL",
                     value="Initialized MonoFace pipeline engine.\nReady to process. Upload source & target files.",
@@ -1104,7 +1145,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Instant Runner
-            with gr.Blocks():
+            with gr.Group():
                 with gr.Row():
                     run_btn = gr.Button(value="START", variant="primary", size="sm")
                     clear_btn = gr.Button(value="CLEAR", size="sm")
@@ -1115,8 +1156,13 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         with gr.Column(scale=7):
             
             # Preview Box
-            with gr.Blocks():
+            with gr.Group():
                 preview_output = gr.Image(label="PREVIEW", type="numpy")
+                preview_refresh_btn = gr.Button(
+                    value="🔄 REFRESH PREVIEW",
+                    variant="secondary",
+                    size="sm"
+                )
                 preview_frame_slider = gr.Slider(
                     label="PREVIEW FRAME",
                     minimum=0,
@@ -1132,17 +1178,17 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Trim Frame Box
-            with gr.Blocks():
+            with gr.Group():
                 with gr.Row():
                     trim_start = gr.Slider(label="TRIM FRAME START", minimum=0, maximum=100, value=0, step=1, visible=False)
                     trim_end = gr.Slider(label="TRIM FRAME END", minimum=0, maximum=100, value=100, step=1, visible=False)
 
             # Face Selector Box
-            with gr.Blocks():
+            with gr.Group():
                 face_selector_mode = gr.Dropdown(
                     label="FACE SELECTOR MODE",
                     choices=["reference", "many", "one"],
-                    value="reference"
+                    value="many"
                 )
                 with gr.Group(visible=True) as reference_container:
                     ref_gallery = gr.Gallery(
@@ -1170,7 +1216,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                     )
 
             # Face Masker Box
-            with gr.Blocks():
+            with gr.Group():
                 with gr.Row():
                     occluder_model = gr.Dropdown(
                         label="FACE OCCLUDER MODEL",
@@ -1218,7 +1264,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                         mask_padding_left = gr.Slider(label="FACE MASK PADDING LEFT", minimum=0, maximum=100, value=0, step=1)
 
             # Face Detector Box
-            with gr.Blocks():
+            with gr.Group():
                 with gr.Row():
                     detector_model = gr.Dropdown(
                         label="FACE DETECTOR MODEL",
@@ -1250,11 +1296,11 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 )
 
             # Face Landmarker Box
-            with gr.Blocks():
+            with gr.Group():
                 landmarker_model = gr.Dropdown(
                     label="FACE LANDMARKER MODEL",
                     choices=["2dfan4", "peppa_wutz", "hrffa"],
-                    value="2dfan4"
+                    value="hrffa"
                 )
                 landmarker_score = gr.Slider(
                     label="FACE LANDMARKER SCORE",
@@ -1267,10 +1313,15 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     # -------------------------------------------------------------
     # Dynamic Events & Callbacks
     # -------------------------------------------------------------
-    tgt_file.change(
-        fn=on_target_change,
-        inputs=[tgt_file],
-        outputs=[out_image, out_video, preview_frame_slider, trim_end]
+    def update_pixel_boost_options(model_name: str, current_pixel_boost: str):
+        choices = get_pixel_boost_choices(model_name)
+        value = current_pixel_boost if current_pixel_boost in choices else "none"
+        return gr.update(choices=choices, value=value)
+
+    swapper_model.change(
+        fn=update_pixel_boost_options,
+        inputs=[swapper_model, pixel_boost],
+        outputs=[pixel_boost]
     )
 
     # Dynamic Mask Types handler: reveals area / region / occlusion / box padding options on click!
@@ -1322,7 +1373,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         landmarker_model,
         landmarker_score,
         face_selector_order,
-        face_selector_position
+        face_selector_position,
+        face_selector_mode
     ]
 
     def on_reference_gallery_select(evt: gr.SelectData):
@@ -1339,19 +1391,21 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         outputs=[face_selector_position, ref_status]
     )
 
-    # Update gallery on target / order / detector / landmarker change
-    for comp in [tgt_file, face_selector_order, detector_model, detector_size, detector_angles, landmarker_model]:
+    # Update gallery on target / order / mode / detector / landmarker change
+    for comp in [tgt_file, face_selector_mode, face_selector_order, detector_model, detector_size, detector_angles, landmarker_model]:
         comp.change(
             fn=update_reference_face_gallery,
             inputs=ref_detector_inputs,
-            outputs=[ref_gallery, ref_status]
+            outputs=[ref_gallery, ref_status],
+            show_progress="minimal"
         )
 
     for comp in [preview_frame_slider, detector_score, landmarker_score, margin_top, margin_right, margin_bottom, margin_left]:
         comp.release(
             fn=update_reference_face_gallery,
             inputs=ref_detector_inputs,
-            outputs=[ref_gallery, ref_status]
+            outputs=[ref_gallery, ref_status],
+            show_progress="minimal"
         )
 
     preview_inputs = [
@@ -1387,25 +1441,12 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         preview_mode
     ]
 
-    # Live preview triggers
-    for comp in [src_files, tgt_file, preview_mode, swapper_model, pixel_boost, detector_model, detector_size, detector_angles, landmarker_model, face_selector_mode, face_selector_order, mask_types, mask_areas, mask_regions, occluder_model]:
-        comp.change(
-            fn=preview_swap_frame,
-            inputs=preview_inputs,
-            outputs=[preview_output]
-        )
-
-    for comp in [preview_frame_slider, swapper_weight, detector_score, landmarker_score, reference_face_distance, mask_blur, mask_padding_top, mask_padding_right, mask_padding_bottom, mask_padding_left, margin_top, margin_right, margin_bottom, margin_left]:
-        comp.release(
-            fn=preview_swap_frame,
-            inputs=preview_inputs,
-            outputs=[preview_output]
-        )
-
-    ref_gallery.select(
+    # Manual preview refresh trigger (prevents Colab disconnects from heavy auto-refreshing)
+    preview_refresh_btn.click(
         fn=preview_swap_frame,
         inputs=preview_inputs,
-        outputs=[preview_output]
+        outputs=[preview_output],
+        show_progress="minimal"
     )
 
     all_batch_inputs = [
@@ -1462,6 +1503,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             return (
                 gr.update(value=None, visible=False),
                 gr.update(value=None, visible=False),
+                gr.update(visible=True),
+                gr.update(visible=False),
                 gr.update(visible=False, value=0, maximum=100),
                 gr.update(visible=False, value=0, maximum=100),
                 gr.update(visible=False, value=100, maximum=100),
@@ -1472,6 +1515,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             return (
                 gr.update(value=None, visible=False),
                 gr.update(value=None, visible=False),
+                gr.update(visible=True),
+                gr.update(visible=False),
                 gr.update(visible=False, value=0, maximum=100),
                 gr.update(visible=False, value=0, maximum=100),
                 gr.update(visible=False, value=100, maximum=100),
@@ -1482,6 +1527,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             return (
                 gr.update(value=str(p), visible=True),
                 gr.update(value=None, visible=False),
+                gr.update(visible=True),
+                gr.update(visible=False),
                 gr.update(visible=False, value=0, maximum=1),
                 gr.update(visible=False, value=0, maximum=1),
                 gr.update(visible=False, value=1, maximum=1),
@@ -1494,6 +1541,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             return (
                 gr.update(value=None, visible=False),
                 gr.update(value=str(p), visible=True),
+                gr.update(visible=False),
+                gr.update(visible=True),
                 gr.update(visible=True, value=0, minimum=0, maximum=max_f, step=1),
                 gr.update(visible=True, value=0, minimum=0, maximum=max_f, step=1),
                 gr.update(visible=True, value=max_f, minimum=0, maximum=max_f, step=1),
@@ -1502,6 +1551,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         return (
             gr.update(value=None, visible=False),
             gr.update(value=None, visible=False),
+            gr.update(visible=True),
+            gr.update(visible=False),
             gr.update(visible=False, value=0, maximum=100),
             gr.update(visible=False, value=0, maximum=100),
             gr.update(visible=False, value=100, maximum=100),
@@ -1517,7 +1568,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     tgt_file.change(
         fn=on_target_change,
         inputs=[tgt_file],
-        outputs=[tgt_image_preview, tgt_video_preview, preview_frame_slider, trim_start, trim_end, output_video_fps]
+        outputs=[tgt_image_preview, tgt_video_preview, out_image, out_video, preview_frame_slider, trim_start, trim_end, output_video_fps]
     )
 
     run_event = run_btn.click(
@@ -1546,17 +1597,18 @@ def setup_colab_keepalive() -> None:
     if not is_colab():
         return
 
-    # 1. Inject JavaScript keepalive directly into the Colab notebook output
+    # 1. Inject non-destructive JavaScript keepalive into Colab notebook output
     try:
         from IPython.display import display, Javascript
         display(Javascript('''
             function ColabKeepAlive() {
+                document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
                 const colabButton = document.querySelector("colab-connect-button");
                 if (colabButton && colabButton.shadowRoot) {
                     const btn = colabButton.shadowRoot.querySelector("#connect");
-                    if (btn) {
+                    if (btn && /connect|reconnect/i.test(btn.textContent || "")) {
                         btn.click();
-                        console.log("[MonoFace] Keepalive: Connect button clicked.");
+                        console.log("[MonoFace] Keepalive: Reconnect button clicked.");
                     }
                 }
             }
@@ -1599,8 +1651,8 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"[INIT] Note: Face analyser models will load on first inference ({e})")
 
-    # Enable Gradio queue for stable WebSocket streaming & long video processing
-    demo.queue(max_size=64)
+    # Enable Gradio queue with single concurrency to protect Colab RAM/VRAM and tunnel stability
+    demo.queue(default_concurrency_limit=1, max_size=32)
 
     is_in_colab = is_colab()
     if is_in_colab:
