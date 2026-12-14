@@ -1,5 +1,6 @@
 #@title MonoFace - Advanced Face Swapping & Processing Interface
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -651,6 +652,66 @@ def preview_swap_frame(
     return _resize_preview_frame(cv2.cvtColor(result_frame, cv2.COLOR_BGR2RGB))
 
 
+def is_huggingface_space() -> bool:
+    return bool(os.environ.get("SPACE_ID") or os.environ.get("HF_SPACE_ID"))
+
+
+DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
+LAST_RUN_STATE_PATH = os.path.join(DEFAULT_OUTPUT_DIR, ".last_run.json")
+_LIVE_STATUS_TEXT = "Initialized MonoFace pipeline engine.\nReady to process. Upload source & target files."
+
+
+def _save_last_run_state(output_path: str, output_type: str, log_text: str) -> None:
+    try:
+        os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
+        with open(LAST_RUN_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(
+                {"output_path": output_path, "output_type": output_type, "log_text": log_text},
+                f,
+            )
+    except Exception:
+        pass
+
+
+def restore_latest_output():
+    """Restores the latest completed output (or live status if still running) after a page refresh."""
+    if is_processing():
+        return gr.update(), gr.update(), _LIVE_STATUS_TEXT
+
+    if os.path.isfile(LAST_RUN_STATE_PATH):
+        try:
+            with open(LAST_RUN_STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            out_path = data.get("output_path")
+            out_type = data.get("output_type")
+            log_text = data.get("log_text") or "Restored latest output."
+            if out_path and os.path.isfile(out_path):
+                if out_type == "video":
+                    return gr.update(value=None, visible=False), gr.update(value=out_path, visible=True), log_text
+                return gr.update(value=out_path, visible=True), gr.update(value=None, visible=False), log_text
+        except Exception:
+            pass
+
+    if os.path.isdir(DEFAULT_OUTPUT_DIR):
+        candidates = sorted(
+            glob.glob(os.path.join(DEFAULT_OUTPUT_DIR, "swapped_*")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        for p in candidates:
+            _, ext = safe_filename(p)
+            if ext in VIDEO_EXTS:
+                return gr.update(value=None, visible=False), gr.update(value=p, visible=True), f"Restored latest output: {os.path.basename(p)}"
+            if ext in IMAGE_EXTS:
+                return gr.update(value=p, visible=True), gr.update(value=None, visible=False), f"Restored latest output: {os.path.basename(p)}"
+
+    return (
+        gr.update(value=None, visible=True),
+        gr.update(value=None, visible=False),
+        "Initialized MonoFace pipeline engine.\nReady to process. Upload source & target files.",
+    )
+
+
 # -----------------------------------------
 # 4) Main Batch Execution Function
 # -----------------------------------------
@@ -696,7 +757,9 @@ def run_batch_swap(
     precision_mode: str = "ACCURACY",
     progress=gr.Progress(track_tqdm=True)
 ) -> Tuple[Optional[str], Optional[str], str]:
+    global _LIVE_STATUS_TEXT
     start_process()
+    _LIVE_STATUS_TEXT = "Processing started on server... You may refresh or click REFRESH OUTPUT once complete."
     if not source_files or not target_file:
         end_process()
         raise gr.Error("Please upload both source image(s) and a target file.")
@@ -828,6 +891,8 @@ def run_batch_swap(
         print(f"[PROCESS] Processing to image succeeded: '{out_basename}' in {elapsed:.2f} seconds")
         dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
         log_text = dl_prefix + f"Processing to image succeeded in {elapsed:.2f} seconds.\nSaved: {out_basename}"
+        _LIVE_STATUS_TEXT = log_text
+        _save_last_run_state(out_img_path, "image", log_text)
         return gr.update(value=out_img_path, visible=True), gr.update(value=None, visible=False), log_text
 
     # ------------------
@@ -941,7 +1006,9 @@ def run_batch_swap(
                 elapsed = time.time() - start_time
                 current_fps = (idx + 1) / max(elapsed, 0.001)
                 ratio = (idx + 1) / total_frames
-                progress(0.15 + (0.75 * ratio), desc=f"Swapping: {idx+1}/{total_frames} [{current_fps:.1f} FPS]")
+                status_msg = f"Swapping: {idx+1}/{total_frames} [{current_fps:.1f} FPS]"
+                _LIVE_STATUS_TEXT = f"Processing video on server ({status_msg})... Click REFRESH OUTPUT after completion."
+                progress(0.15 + (0.75 * ratio), desc=status_msg)
 
     if is_stopping():
         try:
@@ -1001,6 +1068,8 @@ def run_batch_swap(
     print(f"[PROCESS] Processing to video succeeded: '{out_vid_name}' in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)")
     dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
     log_text = dl_prefix + f"Processing to video succeeded in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)\nSaved: {out_vid_name}"
+    _LIVE_STATUS_TEXT = log_text
+    _save_last_run_state(final_video, "video", log_text)
 
     return gr.update(value=None, visible=False), gr.update(value=final_video, visible=True), log_text
 
@@ -1013,7 +1082,8 @@ def get_theme_palette(selected_providers: Optional[List[str]] = None) -> Tuple[g
     Returns (gradio_primary_hue, primary_hex_600, primary_hex_700) for the active execution provider:
       - CUDA / TensorRT: Green
       - DirectX / DirectML: Orange
-      - OpenVINO / CPU: Blue
+      - OpenVINO: Blue
+      - CPU Inference Mode: Gray
     """
     providers = selected_providers if selected_providers is not None else get_default_execution_provider_choices()
     normalized = [str(p).strip().lower() for p in (providers or []) if p]
@@ -1022,7 +1092,9 @@ def get_theme_palette(selected_providers: Optional[List[str]] = None) -> Tuple[g
         return gr.themes.colors.green, "#16a34a", "#15803d"
     if any(p in ("directml", "directx") for p in normalized):
         return gr.themes.colors.orange, "#ea580c", "#c2410c"
-    return gr.themes.colors.blue, "#2563eb", "#1d4ed8"
+    if any(p.startswith("openvino") for p in normalized):
+        return gr.themes.colors.blue, "#2563eb", "#1d4ed8"
+    return gr.themes.colors.gray, "#4b5563", "#374151"
 
 
 def build_dynamic_theme_style(selected_providers: Optional[List[str]] = None) -> str:
@@ -1050,7 +1122,7 @@ def build_dynamic_theme_style(selected_providers: Optional[List[str]] = None) ->
 
 
 def get_facefusion_theme(selected_providers: Optional[List[str]] = None) -> gr.Theme:
-    """Provider-aware FaceFusion theme (OpenVINO=Blue, DirectX=Orange, CUDA=Green)."""
+    """Provider-aware FaceFusion theme (OpenVINO=Blue, DirectX=Orange, CUDA=Green, CPU=Gray)."""
     primary_hue, _, _ = get_theme_palette(selected_providers)
     return gr.themes.Base(
         primary_hue=primary_hue,
@@ -1309,6 +1381,11 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
             with gr.Group():
                 out_image = gr.Image(label="OUTPUT", visible=True)
                 out_video = gr.Video(label="OUTPUT", visible=False)
+                output_refresh_btn = gr.Button(
+                    value="🔄 REFRESH OUTPUT",
+                    variant="secondary",
+                    size="sm"
+                )
 
             # Terminal Box
             with gr.Group():
@@ -1797,8 +1874,15 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     )
 
     def on_clear():
+        global _LIVE_STATUS_TEXT
         stop_process()
-        return None, None, "Processing cancelled / outputs cleared."
+        try:
+            if os.path.isfile(LAST_RUN_STATE_PATH):
+                os.remove(LAST_RUN_STATE_PATH)
+        except Exception:
+            pass
+        _LIVE_STATUS_TEXT = "Processing cancelled / outputs cleared."
+        return gr.update(value=None, visible=True), gr.update(value=None, visible=False), _LIVE_STATUS_TEXT
 
     clear_btn.click(
         fn=on_clear,
@@ -1806,6 +1890,22 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         outputs=[out_image, out_video, status_box],
         cancels=[run_event]
     )
+
+    output_refresh_btn.click(
+        fn=restore_latest_output,
+        inputs=None,
+        outputs=[out_image, out_video, status_box],
+        show_progress="minimal"
+    )
+
+    demo.load(
+        fn=restore_latest_output,
+        inputs=None,
+        outputs=[out_image, out_video, status_box],
+        show_progress="hidden"
+    )
+
+demo.queue(default_concurrency_limit=1, max_size=32)
 
 def is_colab() -> bool:
     return "google.colab" in sys.modules or os.path.exists("/content")
@@ -1865,21 +1965,24 @@ if __name__ == "__main__":
     
     print("[INIT] Preloading face analyser models (Detector, Landmarker, Fan 68/5, Recognizer)...")
     try:
-        preload_face_analyser()
+        preload_face_analyser(landmarker_model="hrffa")
         print("[INIT] Face analyser models preloaded successfully!")
     except Exception as e:
         print(f"[INIT] Note: Face analyser models will load on first inference ({e})")
 
-    # Enable Gradio queue with single concurrency to protect Colab RAM/VRAM and tunnel stability
-    demo.queue(default_concurrency_limit=1, max_size=32)
-
     is_in_colab = is_colab()
+    is_in_hf = is_huggingface_space()
     if is_in_colab:
         setup_colab_keepalive()
         share_mode = True
         print("[LAUNCH] Google Colab detected: Automatic keep-alive and public sharing enabled.")
+    elif is_in_hf:
+        share_mode = False
+        print("[LAUNCH] Hugging Face Space detected: Running CPU-friendly mode on Space port.")
     else:
         share_mode = args.share
+
+    launch_port = int(os.environ.get("PORT", 7860))
 
     try:
         gr.close_all()
@@ -1891,8 +1994,9 @@ if __name__ == "__main__":
             share=share_mode,
             inbrowser=args.inbrowser,
             server_name="0.0.0.0",
-            server_port=7860,
+            server_port=launch_port,
             show_error=True,
+            allowed_paths=[DEFAULT_OUTPUT_DIR],
             theme=get_facefusion_theme(),
             css=get_facefusion_css(),
             head=get_facefusion_head()
@@ -1903,6 +2007,7 @@ if __name__ == "__main__":
             share=share_mode,
             inbrowser=args.inbrowser,
             show_error=True,
+            allowed_paths=[DEFAULT_OUTPUT_DIR],
             theme=get_facefusion_theme(),
             css=get_facefusion_css(),
             head=get_facefusion_head()
