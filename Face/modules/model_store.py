@@ -24,6 +24,40 @@ _SESSION_CACHE: Dict[Tuple[str, Tuple[Any, ...]], onnxruntime.InferenceSession] 
 
 _VERIFIED_PROVIDERS: Optional[List[Any]] = None
 _EXECUTION_THREAD_COUNT: Optional[int] = None
+_OV_GPU_SUPPORTED: Optional[bool] = None
+
+
+def is_huggingface_space() -> bool:
+    """Returns True when running inside a Hugging Face Spaces container."""
+    return bool(os.environ.get('SPACE_ID') or os.environ.get('HF_SPACE_ID'))
+
+
+def is_huggingface_zerogpu() -> bool:
+    """Returns True when running inside a Hugging Face ZeroGPU Space."""
+    if not is_huggingface_space():
+        return False
+    flag = os.environ.get('SPACES_ZERO_GPU', '').strip().lower()
+    return flag in ('1', 'true', 'yes')
+
+
+def is_openvino_gpu_supported() -> bool:
+    """Checks whether Intel OpenVINO detects a usable GPU device on this machine."""
+    global _OV_GPU_SUPPORTED
+    if _OV_GPU_SUPPORTED is not None:
+        return _OV_GPU_SUPPORTED
+
+    if 'OpenVINOExecutionProvider' not in onnxruntime.get_available_providers():
+        _OV_GPU_SUPPORTED = False
+        return False
+
+    try:
+        import openvino as _ov
+        devices = _ov.Core().available_devices
+        _OV_GPU_SUPPORTED = any(str(d).upper().startswith('GPU') for d in devices)
+    except Exception:
+        _OV_GPU_SUPPORTED = False
+
+    return _OV_GPU_SUPPORTED
 
 
 def set_execution_thread_count(thread_count: Optional[int]) -> None:
@@ -68,14 +102,18 @@ def get_available_execution_provider_choices() -> List[str]:
     """Returns FaceFusion-style lowercase execution provider choices detected in ONNX Runtime."""
     available = onnxruntime.get_available_providers()
     choices: List[str] = []
-    if 'CUDAExecutionProvider' in available:
+    if is_huggingface_zerogpu():
+        choices.append('zerogpu')
+    elif 'CUDAExecutionProvider' in available:
         choices.append('cuda')
-    if 'TensorrtExecutionProvider' in available:
+    if 'TensorrtExecutionProvider' in available and not is_huggingface_zerogpu():
         choices.append('tensorrt')
     if 'DmlExecutionProvider' in available:
         choices.append('directml')
     if 'OpenVINOExecutionProvider' in available:
-        choices.extend(['openvino-gpu', 'openvino-cpu'])
+        if is_openvino_gpu_supported():
+            choices.append('openvino-gpu')
+        choices.append('openvino-cpu')
     if 'CPUExecutionProvider' in available or not choices:
         choices.append('cpu')
     return choices
@@ -84,7 +122,7 @@ def get_available_execution_provider_choices() -> List[str]:
 def get_default_execution_provider_choices() -> List[str]:
     """Returns default selected execution provider choice(s) based on available hardware."""
     choices = get_available_execution_provider_choices()
-    for preferred in ('cuda', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu'):
+    for preferred in ('zerogpu', 'cuda', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu'):
         if preferred in choices:
             return [preferred]
     return ['cpu']
@@ -104,7 +142,8 @@ def get_default_providers() -> List[Any]:
     elif 'DmlExecutionProvider' in available:
         providers.append('DmlExecutionProvider')
     elif 'OpenVINOExecutionProvider' in available:
-        providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', 'ACCURACY')))
+        ov_dev = 'GPU' if is_openvino_gpu_supported() else 'CPU'
+        providers.append(('OpenVINOExecutionProvider', _build_openvino_options(ov_dev, 'ACCURACY')))
 
     if 'CPUExecutionProvider' in available or not providers:
         providers.append('CPUExecutionProvider')
@@ -119,7 +158,7 @@ def resolve_execution_providers(
 ) -> List[Any]:
     """
     Resolves ONNX Runtime execution providers from UI Execution Providers checkboxes
-    ('cuda', 'tensorrt', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu') and precision_mode.
+    ('zerogpu', 'cuda', 'tensorrt', 'directml', 'openvino-gpu', 'openvino-cpu', 'cpu') and precision_mode.
     """
     available = onnxruntime.get_available_providers()
     selected = [str(p).strip().lower() for p in (selected_providers or []) if p]
@@ -130,14 +169,18 @@ def resolve_execution_providers(
     has_ov_already = False
 
     for choice in selected:
-        if choice == 'cuda' and 'CUDAExecutionProvider' in available:
+        if choice == 'zerogpu':
+            if 'CUDAExecutionProvider' in available:
+                providers.append('CUDAExecutionProvider')
+        elif choice == 'cuda' and 'CUDAExecutionProvider' in available:
             providers.append('CUDAExecutionProvider')
         elif choice == 'tensorrt' and 'TensorrtExecutionProvider' in available:
             providers.append('TensorrtExecutionProvider')
         elif choice == 'directml' and 'DmlExecutionProvider' in available:
             providers.append('DmlExecutionProvider')
         elif choice in ('openvino-gpu', 'openvino') and 'OpenVINOExecutionProvider' in available and not has_ov_already:
-            providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', precision_mode)))
+            ov_dev = 'GPU' if is_openvino_gpu_supported() else 'CPU'
+            providers.append(('OpenVINOExecutionProvider', _build_openvino_options(ov_dev, precision_mode)))
             has_ov_already = True
         elif choice == 'openvino-cpu' and 'OpenVINOExecutionProvider' in available and not has_ov_already:
             providers.append(('OpenVINOExecutionProvider', _build_openvino_options('CPU', precision_mode)))
@@ -147,7 +190,7 @@ def resolve_execution_providers(
                 providers.append('CUDAExecutionProvider')
             if 'DmlExecutionProvider' in available:
                 providers.append('DmlExecutionProvider')
-            if 'OpenVINOExecutionProvider' in available and not has_ov_already:
+            if 'OpenVINOExecutionProvider' in available and not has_ov_already and is_openvino_gpu_supported():
                 providers.append(('OpenVINOExecutionProvider', _build_openvino_options('GPU', precision_mode)))
                 has_ov_already = True
         elif choice == 'cpu' and 'CPUExecutionProvider' in available:

@@ -24,12 +24,20 @@ except Exception:
 import onnxruntime
 from tqdm import tqdm
 
+try:
+    import spaces  # type: ignore  # Hugging Face ZeroGPU
+except Exception:
+    spaces = None
+
 from Face.modules import FaceSwapper, free_memory
 from Face.modules.face_swapper import SWAPPER_CONFIGS
 from Face.modules.model_store import (
     get_available_execution_provider_choices,
     get_default_execution_provider_choices,
     get_precision_mode_choices,
+    is_huggingface_space,
+    is_huggingface_zerogpu,
+    is_openvino_gpu_supported,
     make_provider_cache_key,
     release_session,
     resolve_execution_providers,
@@ -74,7 +82,29 @@ def get_pixel_boost_choices(model_name: str) -> List[str]:
 _CACHED_PIPELINE: Dict[str, Any] = {}
 
 
+def _uses_openvino(selected_providers: Optional[List[str]]) -> bool:
+    return any(str(p).strip().lower().startswith("openvino") for p in (selected_providers or []))
+
+
+def _uses_zerogpu(selected_providers: Optional[List[str]]) -> bool:
+    return (
+        is_huggingface_zerogpu()
+        and spaces is not None
+        and any(str(p).strip().lower() == "zerogpu" for p in (selected_providers or []))
+    )
+
+
+def _zerogpu_decorator(duration: int = 120):
+    if spaces is not None and is_huggingface_zerogpu():
+        return spaces.GPU(duration=duration)
+    return lambda fn: fn
+
+
 def get_hw_banner_text(selected_providers: Optional[List[str]], precision_mode: str = "ACCURACY") -> str:
+    selected_lower = [str(p).strip().lower() for p in (selected_providers or []) if p]
+    if "zerogpu" in selected_lower and is_huggingface_zerogpu():
+        return "⚡ GPU ACCELERATION: HUGGINGFACE ZEROGPU"
+
     resolved = resolve_execution_providers(selected_providers, precision_mode=precision_mode)
     primary = resolved[0] if resolved else "CPUExecutionProvider"
     if isinstance(primary, tuple):
@@ -434,7 +464,7 @@ def crop_face_avatar(vision_frame: np.ndarray, face: Face, size: Tuple[int, int]
     return cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
 
 
-def update_reference_face_gallery(
+def _update_reference_face_gallery_impl(
     target_file: Optional[str],
     frame_index: int,
     detector_model: str,
@@ -514,6 +544,56 @@ def update_reference_face_gallery(
         return [], f"Face detection error: {str(e)}"
 
 
+@_zerogpu_decorator(duration=60)
+def _update_reference_face_gallery_zerogpu(*args):
+    return _update_reference_face_gallery_impl(*args)
+
+
+def update_reference_face_gallery(
+    target_file: Optional[str],
+    frame_index: int,
+    detector_model: str,
+    detector_size_str: str,
+    detector_score: float,
+    detector_angles: List[int],
+    margin_top: int,
+    margin_right: int,
+    margin_bottom: int,
+    margin_left: int,
+    landmarker_model: str,
+    landmarker_score: float,
+    face_selector_order: str,
+    face_selector_position: int,
+    face_selector_mode: str = "reference",
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY"
+) -> Tuple[List[Tuple[np.ndarray, str]], str]:
+    args = (
+        target_file,
+        frame_index,
+        detector_model,
+        detector_size_str,
+        detector_score,
+        detector_angles,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        landmarker_model,
+        landmarker_score,
+        face_selector_order,
+        face_selector_position,
+        face_selector_mode,
+        execution_providers,
+        execution_thread_count,
+        precision_mode,
+    )
+    if _uses_zerogpu(execution_providers):
+        return _update_reference_face_gallery_zerogpu(*args)
+    return _update_reference_face_gallery_impl(*args)
+
+
 def _resize_preview_frame(rgb_frame: np.ndarray, max_dim: int = 1280) -> np.ndarray:
     """Downscales large preview frames before Gradio serialization to prevent Colab tunnel timeouts."""
     h, w = rgb_frame.shape[:2]
@@ -527,7 +607,7 @@ def _resize_preview_frame(rgb_frame: np.ndarray, max_dim: int = 1280) -> np.ndar
 # -----------------------------------------
 # 3) Interactive Preview Function
 # -----------------------------------------
-def preview_swap_frame(
+def _preview_swap_frame_impl(
     source_files: List[str],
     target_file: str,
     frame_index: int,
@@ -652,8 +732,84 @@ def preview_swap_frame(
     return _resize_preview_frame(cv2.cvtColor(result_frame, cv2.COLOR_BGR2RGB))
 
 
-def is_huggingface_space() -> bool:
-    return bool(os.environ.get("SPACE_ID") or os.environ.get("HF_SPACE_ID"))
+@_zerogpu_decorator(duration=60)
+def _preview_swap_frame_zerogpu(*args):
+    return _preview_swap_frame_impl(*args)
+
+
+def preview_swap_frame(
+    source_files: List[str],
+    target_file: str,
+    frame_index: int,
+    swapper_model: str,
+    swapper_weight: float,
+    pixel_boost: str,
+    detector_model: str,
+    detector_size: str,
+    detector_score: float,
+    detector_angles: List[int],
+    margin_top: int,
+    margin_right: int,
+    margin_bottom: int,
+    margin_left: int,
+    landmarker_model: str,
+    landmarker_score: float,
+    face_selector_mode: str,
+    face_selector_order: str,
+    face_selector_position: int,
+    reference_face_distance: float,
+    mask_types: List[str],
+    mask_blur: float,
+    mask_padding_top: int,
+    mask_padding_right: int,
+    mask_padding_bottom: int,
+    mask_padding_left: int,
+    occluder_model: str,
+    mask_areas: List[str],
+    mask_regions: List[str],
+    preview_mode: str = "default",
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY"
+) -> np.ndarray:
+    args = (
+        source_files,
+        target_file,
+        frame_index,
+        swapper_model,
+        swapper_weight,
+        pixel_boost,
+        detector_model,
+        detector_size,
+        detector_score,
+        detector_angles,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        landmarker_model,
+        landmarker_score,
+        face_selector_mode,
+        face_selector_order,
+        face_selector_position,
+        reference_face_distance,
+        mask_types,
+        mask_blur,
+        mask_padding_top,
+        mask_padding_right,
+        mask_padding_bottom,
+        mask_padding_left,
+        occluder_model,
+        mask_areas,
+        mask_regions,
+        preview_mode,
+        execution_providers,
+        execution_thread_count,
+        precision_mode,
+    )
+    if _uses_zerogpu(execution_providers):
+        return _preview_swap_frame_zerogpu(*args)
+    return _preview_swap_frame_impl(*args)
 
 
 DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
@@ -715,6 +871,352 @@ def restore_latest_output():
 # -----------------------------------------
 # 4) Main Batch Execution Function
 # -----------------------------------------
+def _run_batch_swap_impl(
+    source_files: Any,
+    target_file: str,
+    preview_frame_index: int,
+    output_custom_path: str,
+    output_video_fps: float,
+    output_video_quality: int,
+    output_video_encoder: str,
+    output_video_preset: str,
+    trim_start: float,
+    trim_end: float,
+    swapper_model: str,
+    swapper_weight: float,
+    pixel_boost: str,
+    detector_model: str,
+    detector_size: str,
+    detector_score: float,
+    detector_angles: List[int],
+    margin_top: int,
+    margin_right: int,
+    margin_bottom: int,
+    margin_left: int,
+    landmarker_model: str,
+    landmarker_score: float,
+    face_selector_mode: str,
+    face_selector_order: str,
+    face_selector_position: int,
+    reference_face_distance: float,
+    mask_types: List[str],
+    mask_blur: float,
+    mask_padding_top: int,
+    mask_padding_right: int,
+    mask_padding_bottom: int,
+    mask_padding_left: int,
+    occluder_model: str,
+    mask_areas: List[str],
+    mask_regions: List[str],
+    execution_providers: Optional[List[str]] = None,
+    execution_thread_count: Optional[int] = None,
+    precision_mode: str = "ACCURACY",
+    progress=None
+) -> Tuple[Optional[str], Optional[str], str]:
+    global _LIVE_STATUS_TEXT
+
+    def _report_progress(val: float, desc: str) -> None:
+        if progress is not None:
+            progress(val, desc=desc)
+
+    if not source_files or not target_file:
+        raise gr.Error("Please upload both source image(s) and a target file.")
+
+    src_list = source_files if isinstance(source_files, list) else [source_files]
+    if len(src_list) == 0 or not src_list[0]:
+        raise gr.Error("Please upload at least one valid source face image.")
+
+    target_name, ext = safe_filename(target_file)
+    print(f"[TARGET] Target File: {target_file} (Format: {ext})")
+
+    download_logs: List[str] = []
+
+    def runtime_download_tracker(model_name: str, percent: float, downloaded: int, total_size: int, speed_mb: float):
+        done_mb = downloaded / (1024 * 1024)
+        tot_mb = total_size / (1024 * 1024)
+        ratio = min(1.0, downloaded / max(1, total_size))
+        _report_progress(ratio * 0.05, f"Downloading {model_name}: {percent:.0f}% ({done_mb:.1f}/{tot_mb:.1f} MB @ {speed_mb:.1f} MB/s)")
+        if percent >= 100.0 or downloaded >= total_size:
+            download_logs.append(f"[MONOFACE.DOWNLOAD] Model ready: {model_name} ({tot_mb:.1f} MB)")
+
+    set_download_callback(runtime_download_tracker)
+
+    try:
+        analyser, swapper = create_pipeline(
+            swapper_model=swapper_model,
+            swapper_weight=swapper_weight,
+            pixel_boost=pixel_boost,
+            detector_model=detector_model,
+            detector_size_str=detector_size,
+            detector_score=detector_score,
+            detector_angles=detector_angles,
+            margin_top=margin_top,
+            margin_right=margin_right,
+            margin_bottom=margin_bottom,
+            margin_left=margin_left,
+            landmarker_model=landmarker_model,
+            landmarker_score=landmarker_score,
+            mask_types=mask_types,
+            mask_blur=mask_blur,
+            mask_padding_top=mask_padding_top,
+            mask_padding_right=mask_padding_right,
+            mask_padding_bottom=mask_padding_bottom,
+            mask_padding_left=mask_padding_left,
+            occluder_model=occluder_model,
+            mask_areas=mask_areas,
+            mask_regions=mask_regions,
+            execution_providers=execution_providers,
+            execution_thread_count=execution_thread_count,
+            precision_mode=precision_mode
+        )
+    finally:
+        set_download_callback(None)
+
+    if is_stopping():
+        return None, None, "Processing cancelled by user."
+
+    _report_progress(0.05, "Extracting Source Face Embeddings...")
+    source_face = get_source_face_from_paths(analyser, src_list)
+
+    if is_stopping():
+        return None, None, "Processing cancelled by user."
+
+    # Output directory
+    output_dir = output_custom_path.strip() if output_custom_path and output_custom_path.strip() else os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
+    os.makedirs(output_dir, exist_ok=True)
+
+    # ------------------
+    # Image Target Mode
+    # ------------------
+    if ext in IMAGE_EXTS:
+        start_time = time.time()
+        print(f"[PROCESS] Processing image: '{target_name}'...")
+        _report_progress(0.4, "Swapping face in image...")
+        img = read_image(target_file)
+        target_faces = analyser.get_many_faces([img], extract_embedding=True)
+
+        if not target_faces:
+            raise gr.Error("No faces detected in target image with current detector settings.")
+
+        if is_stopping():
+            return None, None, "Processing cancelled by user."
+
+        reference_face = None
+        if face_selector_mode == 'reference':
+            sorted_all = analyser.sort_faces(target_faces, face_selector_order)
+            ref_idx = min(max(0, int(face_selector_position)), len(sorted_all) - 1)
+            reference_face = sorted_all[ref_idx]
+
+        selected_faces = analyser.select_faces(
+            target_faces=target_faces,
+            mode=face_selector_mode,
+            order=face_selector_order,
+            position=int(face_selector_position),
+            reference_face=reference_face,
+            reference_distance=float(reference_face_distance)
+        )
+
+        if not selected_faces:
+            raise gr.Error("No matching faces found for the specified selector criteria.")
+
+        res = img.copy()
+        for target_face in selected_faces:
+            if is_stopping():
+                return None, None, "Processing cancelled by user."
+            res = swapper.swap_face(
+                source_face,
+                target_face,
+                res,
+                pixel_boost=pixel_boost,
+                mask_areas=mask_areas,
+                mask_regions=mask_regions
+            )
+
+        out_img_path = os.path.join(output_dir, f"swapped_{target_name}.png")
+        cv2.imwrite(out_img_path, res)
+        _report_progress(1.0, "Completed!")
+
+        elapsed = time.time() - start_time
+        out_basename = os.path.basename(out_img_path)
+        print(f"[PROCESS] Processing to image succeeded: '{out_basename}' in {elapsed:.2f} seconds")
+        dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
+        log_text = dl_prefix + f"Processing to image succeeded in {elapsed:.2f} seconds.\nSaved: {out_basename}"
+        return out_img_path, "image", log_text
+
+    # ------------------
+    # Video Target Mode
+    # ------------------
+    temp_dir = os.path.join(output_dir, "temp_frames")
+    swapped_dir = os.path.join(output_dir, "temp_swapped_frames")
+
+    if is_stopping():
+        return None, None, "Processing cancelled by user."
+
+    _report_progress(0.1, "Extracting video frames via FFmpeg...")
+    try:
+        real_fps = extract_frames_ffmpeg(
+            video_path=target_file,
+            output_dir=temp_dir,
+            start_frame=int(trim_start),
+            end_frame=int(trim_end),
+            fps_override=output_video_fps,
+            quality_0_100=output_video_quality
+        )
+    except Exception as e:
+        raise gr.Error(f"Video extraction error: {e}")
+
+    if is_stopping():
+        try:
+            shutil.rmtree(temp_dir)
+        except Exception:
+            pass
+        return None, None, "Processing cancelled by user."
+
+    if os.path.exists(swapped_dir):
+        shutil.rmtree(swapped_dir)
+    os.makedirs(swapped_dir, exist_ok=True)
+
+    frame_files = sorted(glob.glob(os.path.join(temp_dir, "*.jpg")))
+    total_frames = len(frame_files)
+
+    if total_frames == 0:
+        raise gr.Error("No frames extracted! Please check your trim settings.")
+
+    print(f"[PROCESS] Processing {total_frames} frames using {swapper_model} (Mode: {face_selector_mode}, Order: {face_selector_order})...")
+    start_time = time.time()
+    prepared_source_embedding = swapper.prepare_source_embedding(source_face)
+
+    reference_face = None
+    if face_selector_mode == 'reference' and total_frames > 0:
+        ref_frame_num = int(np.clip(preview_frame_index, 0, total_frames - 1))
+        ref_frame_path = frame_files[ref_frame_num] if ref_frame_num < len(frame_files) else frame_files[0]
+        ref_frame = cv2.imread(ref_frame_path)
+        ref_faces = analyser.get_many_faces([ref_frame], extract_embedding=True)
+        if ref_faces:
+            sorted_ref = analyser.sort_faces(ref_faces, face_selector_order)
+            ref_idx = min(max(0, int(face_selector_position)), len(sorted_ref) - 1)
+            reference_face = sorted_ref[ref_idx]
+            print(f"[REFERENCE] Reference face identity established from Preview Frame #{ref_frame_num}")
+
+    need_embeddings = (face_selector_mode == 'reference')
+
+    # Terminal progress bar using tqdm (throttled to avoid flooding Colab stdout / Gradio SSE)
+    last_progress_time = 0.0
+    with tqdm(total=total_frames, desc="Processing", unit="frame", ascii=" =", file=sys.stdout, dynamic_ncols=True, mininterval=1.0) as pbar:
+        for idx, frame_path in enumerate(frame_files):
+            # Check cancellation signal on every frame
+            if is_stopping():
+                print(f"\n[PROCESS] Processing stopped by user at frame {idx}/{total_frames}.")
+                try:
+                    shutil.rmtree(temp_dir)
+                    shutil.rmtree(swapped_dir)
+                except Exception:
+                    pass
+                clear_face_cache()
+                free_memory()
+                return None, None, f"Processing stopped by user at frame {idx}/{total_frames}."
+
+            frame = cv2.imread(frame_path)
+            target_faces = analyser.get_many_faces([frame], extract_embedding=need_embeddings)
+
+            if target_faces:
+                selected_faces = analyser.select_faces(
+                    target_faces=target_faces,
+                    mode=face_selector_mode,
+                    order=face_selector_order,
+                    position=int(face_selector_position),
+                    reference_face=reference_face,
+                    reference_distance=float(reference_face_distance)
+                )
+                for target_face in selected_faces:
+                    frame = swapper.swap_face(
+                        source_face,
+                        target_face,
+                        frame,
+                        pixel_boost=pixel_boost,
+                        prepared_source_embedding=prepared_source_embedding,
+                        mask_areas=mask_areas,
+                        mask_regions=mask_regions
+                    )
+
+            out_name = os.path.basename(frame_path)
+            cv2.imwrite(os.path.join(swapped_dir, out_name), frame)
+            pbar.update(1)
+
+            now = time.monotonic()
+            if (now - last_progress_time) >= 0.5 or idx == total_frames - 1:
+                last_progress_time = now
+                elapsed = time.time() - start_time
+                current_fps = (idx + 1) / max(elapsed, 0.001)
+                ratio = (idx + 1) / total_frames
+                status_msg = f"Swapping: {idx+1}/{total_frames} [{current_fps:.1f} FPS]"
+                _LIVE_STATUS_TEXT = f"Processing video on server ({status_msg})... Click REFRESH OUTPUT after completion."
+                _report_progress(0.15 + (0.75 * ratio), status_msg)
+
+    if is_stopping():
+        try:
+            shutil.rmtree(temp_dir)
+            shutil.rmtree(swapped_dir)
+        except Exception:
+            pass
+        clear_face_cache()
+        free_memory()
+        return None, None, "Processing cancelled by user."
+
+    # Stitch video back
+    _report_progress(0.92, "Stitching frames with FFmpeg...")
+    final_video = os.path.join(output_dir, f"swapped_{target_name}.mp4")
+    temp_vid = frames_to_video_ffmpeg(
+        swapped_dir,
+        final_video,
+        real_fps,
+        video_encoder=output_video_encoder,
+        video_preset=output_video_preset,
+        video_quality=output_video_quality
+    )
+
+    # Sync Audio
+    _report_progress(0.97, "Synchronizing audio track...")
+    total_orig_frames, orig_fps, _, _ = get_video_info(target_file)
+    s_sec = frame_to_sec(int(trim_start), orig_fps)
+
+    cmd_audio = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", temp_vid,
+        "-ss", str(s_sec), "-i", target_file,
+        "-map", "0:v", "-map", "1:a?",
+        "-c:v", "copy", "-c:a", "aac",
+        "-shortest",
+        final_video
+    ]
+    subprocess.run(cmd_audio)
+
+    # Cleanup
+    try:
+        shutil.rmtree(temp_dir)
+        shutil.rmtree(swapped_dir)
+        if os.path.exists(temp_vid):
+            os.remove(temp_vid)
+    except Exception:
+        pass
+
+    clear_face_cache()
+    free_memory()
+
+    total_time = time.time() - start_time
+    avg_fps = total_frames / max(total_time, 0.001)
+    out_vid_name = os.path.basename(final_video)
+    print(f"[PROCESS] Processing to video succeeded: '{out_vid_name}' in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)")
+    dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
+    log_text = dl_prefix + f"Processing to video succeeded in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)\nSaved: {out_vid_name}"
+    return final_video, "video", log_text
+
+
+@_zerogpu_decorator(duration=300)
+def _run_batch_swap_zerogpu(*args):
+    return _run_batch_swap_impl(*args, progress=None)
+
+
 def run_batch_swap(
     source_files: Any,
     target_file: str,
@@ -760,318 +1262,65 @@ def run_batch_swap(
     global _LIVE_STATUS_TEXT
     start_process()
     _LIVE_STATUS_TEXT = "Processing started on server... You may refresh or click REFRESH OUTPUT once complete."
-    if not source_files or not target_file:
-        end_process()
-        raise gr.Error("Please upload both source image(s) and a target file.")
-
-    src_list = source_files if isinstance(source_files, list) else [source_files]
-    if len(src_list) == 0 or not src_list[0]:
-        end_process()
-        raise gr.Error("Please upload at least one valid source face image.")
-
-    target_name, ext = safe_filename(target_file)
-    print(f"[TARGET] Target File: {target_file} (Format: {ext})")
-
-    download_logs: List[str] = []
-
-    def runtime_download_tracker(model_name: str, percent: float, downloaded: int, total_size: int, speed_mb: float):
-        done_mb = downloaded / (1024 * 1024)
-        tot_mb = total_size / (1024 * 1024)
-        ratio = min(1.0, downloaded / max(1, total_size))
-        progress(ratio * 0.05, desc=f"Downloading {model_name}: {percent:.0f}% ({done_mb:.1f}/{tot_mb:.1f} MB @ {speed_mb:.1f} MB/s)")
-        if percent >= 100.0 or downloaded >= total_size:
-            download_logs.append(f"[MONOFACE.DOWNLOAD] Model ready: {model_name} ({tot_mb:.1f} MB)")
-
-    set_download_callback(runtime_download_tracker)
-
-    try:
-        analyser, swapper = create_pipeline(
-            swapper_model=swapper_model,
-            swapper_weight=swapper_weight,
-            pixel_boost=pixel_boost,
-            detector_model=detector_model,
-            detector_size_str=detector_size,
-            detector_score=detector_score,
-            detector_angles=detector_angles,
-            margin_top=margin_top,
-            margin_right=margin_right,
-            margin_bottom=margin_bottom,
-            margin_left=margin_left,
-            landmarker_model=landmarker_model,
-            landmarker_score=landmarker_score,
-            mask_types=mask_types,
-            mask_blur=mask_blur,
-            mask_padding_top=mask_padding_top,
-            mask_padding_right=mask_padding_right,
-            mask_padding_bottom=mask_padding_bottom,
-            mask_padding_left=mask_padding_left,
-            occluder_model=occluder_model,
-            mask_areas=mask_areas,
-            mask_regions=mask_regions,
-            execution_providers=execution_providers,
-            execution_thread_count=execution_thread_count,
-            precision_mode=precision_mode
-        )
-    finally:
-        set_download_callback(None)
-
-    if is_stopping():
-        end_process()
-        return None, None, "Processing cancelled by user."
-
-    progress(0.05, desc="Extracting Source Face Embeddings...")
-    source_face = get_source_face_from_paths(analyser, src_list)
-
-    if is_stopping():
-        end_process()
-        return None, None, "Processing cancelled by user."
-
-    # Output directory
-    output_dir = output_custom_path.strip() if output_custom_path and output_custom_path.strip() else os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
-    os.makedirs(output_dir, exist_ok=True)
-
-    # ------------------
-    # Image Target Mode
-    # ------------------
-    if ext in IMAGE_EXTS:
-        start_time = time.time()
-        print(f"[PROCESS] Processing image: '{target_name}'...")
-        progress(0.4, desc="Swapping face in image...")
-        img = read_image(target_file)
-        target_faces = analyser.get_many_faces([img], extract_embedding=True)
-
-        if not target_faces:
-            end_process()
-            raise gr.Error("No faces detected in target image with current detector settings.")
-
-        if is_stopping():
-            end_process()
-            return None, None, "Processing cancelled by user."
-
-        reference_face = None
-        if face_selector_mode == 'reference':
-            sorted_all = analyser.sort_faces(target_faces, face_selector_order)
-            ref_idx = min(max(0, int(face_selector_position)), len(sorted_all) - 1)
-            reference_face = sorted_all[ref_idx]
-
-        selected_faces = analyser.select_faces(
-            target_faces=target_faces,
-            mode=face_selector_mode,
-            order=face_selector_order,
-            position=int(face_selector_position),
-            reference_face=reference_face,
-            reference_distance=float(reference_face_distance)
-        )
-
-        if not selected_faces:
-            end_process()
-            raise gr.Error("No matching faces found for the specified selector criteria.")
-
-        res = img.copy()
-        for target_face in selected_faces:
-            if is_stopping():
-                end_process()
-                return None, None, "Processing cancelled by user."
-            res = swapper.swap_face(
-                source_face,
-                target_face,
-                res,
-                pixel_boost=pixel_boost,
-                mask_areas=mask_areas,
-                mask_regions=mask_regions
-            )
-
-        out_img_path = os.path.join(output_dir, f"swapped_{target_name}.png")
-        cv2.imwrite(out_img_path, res)
-        progress(1.0, desc="Completed!")
-        end_process()
-
-        elapsed = time.time() - start_time
-        out_basename = os.path.basename(out_img_path)
-        print(f"[PROCESS] Processing to image succeeded: '{out_basename}' in {elapsed:.2f} seconds")
-        dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
-        log_text = dl_prefix + f"Processing to image succeeded in {elapsed:.2f} seconds.\nSaved: {out_basename}"
-        _LIVE_STATUS_TEXT = log_text
-        _save_last_run_state(out_img_path, "image", log_text)
-        return gr.update(value=out_img_path, visible=True), gr.update(value=None, visible=False), log_text
-
-    # ------------------
-    # Video Target Mode
-    # ------------------
-    temp_dir = os.path.join(output_dir, "temp_frames")
-    swapped_dir = os.path.join(output_dir, "temp_swapped_frames")
-
-    if is_stopping():
-        end_process()
-        return None, None, "Processing cancelled by user."
-
-    progress(0.1, desc="Extracting video frames via FFmpeg...")
-    try:
-        real_fps = extract_frames_ffmpeg(
-            video_path=target_file,
-            output_dir=temp_dir,
-            start_frame=int(trim_start),
-            end_frame=int(trim_end),
-            fps_override=output_video_fps,
-            quality_0_100=output_video_quality
-        )
-    except Exception as e:
-        end_process()
-        raise gr.Error(f"Video extraction error: {e}")
-
-    if is_stopping():
-        try:
-            shutil.rmtree(temp_dir)
-        except Exception:
-            pass
-        end_process()
-        return None, None, "Processing cancelled by user."
-
-    if os.path.exists(swapped_dir):
-        shutil.rmtree(swapped_dir)
-    os.makedirs(swapped_dir, exist_ok=True)
-
-    frame_files = sorted(glob.glob(os.path.join(temp_dir, "*.jpg")))
-    total_frames = len(frame_files)
-
-    if total_frames == 0:
-        end_process()
-        raise gr.Error("No frames extracted! Please check your trim settings.")
-
-    print(f"[PROCESS] Processing {total_frames} frames using {swapper_model} (Mode: {face_selector_mode}, Order: {face_selector_order})...")
-    start_time = time.time()
-    prepared_source_embedding = swapper.prepare_source_embedding(source_face)
-
-    reference_face = None
-    if face_selector_mode == 'reference' and total_frames > 0:
-        ref_frame_num = int(np.clip(preview_frame_index, 0, total_frames - 1))
-        ref_frame_path = frame_files[ref_frame_num] if ref_frame_num < len(frame_files) else frame_files[0]
-        ref_frame = cv2.imread(ref_frame_path)
-        ref_faces = analyser.get_many_faces([ref_frame], extract_embedding=True)
-        if ref_faces:
-            sorted_ref = analyser.sort_faces(ref_faces, face_selector_order)
-            ref_idx = min(max(0, int(face_selector_position)), len(sorted_ref) - 1)
-            reference_face = sorted_ref[ref_idx]
-            print(f"[REFERENCE] Reference face identity established from Preview Frame #{ref_frame_num}")
-
-    need_embeddings = (face_selector_mode == 'reference')
-
-    # Terminal progress bar using tqdm (throttled to avoid flooding Colab stdout / Gradio SSE)
-    last_progress_time = 0.0
-    with tqdm(total=total_frames, desc="Processing", unit="frame", ascii=" =", file=sys.stdout, dynamic_ncols=True, mininterval=1.0) as pbar:
-        for idx, frame_path in enumerate(frame_files):
-            # Check cancellation signal on every frame
-            if is_stopping():
-                print(f"\n[PROCESS] Processing stopped by user at frame {idx}/{total_frames}.")
-                try:
-                    shutil.rmtree(temp_dir)
-                    shutil.rmtree(swapped_dir)
-                except Exception:
-                    pass
-                clear_face_cache()
-                free_memory()
-                end_process()
-                return None, None, f"Processing stopped by user at frame {idx}/{total_frames}."
-
-            frame = cv2.imread(frame_path)
-            target_faces = analyser.get_many_faces([frame], extract_embedding=need_embeddings)
-
-            if target_faces:
-                selected_faces = analyser.select_faces(
-                    target_faces=target_faces,
-                    mode=face_selector_mode,
-                    order=face_selector_order,
-                    position=int(face_selector_position),
-                    reference_face=reference_face,
-                    reference_distance=float(reference_face_distance)
-                )
-                for target_face in selected_faces:
-                    frame = swapper.swap_face(
-                        source_face,
-                        target_face,
-                        frame,
-                        pixel_boost=pixel_boost,
-                        prepared_source_embedding=prepared_source_embedding,
-                        mask_areas=mask_areas,
-                        mask_regions=mask_regions
-                    )
-
-            out_name = os.path.basename(frame_path)
-            cv2.imwrite(os.path.join(swapped_dir, out_name), frame)
-            pbar.update(1)
-
-            now = time.monotonic()
-            if (now - last_progress_time) >= 0.5 or idx == total_frames - 1:
-                last_progress_time = now
-                elapsed = time.time() - start_time
-                current_fps = (idx + 1) / max(elapsed, 0.001)
-                ratio = (idx + 1) / total_frames
-                status_msg = f"Swapping: {idx+1}/{total_frames} [{current_fps:.1f} FPS]"
-                _LIVE_STATUS_TEXT = f"Processing video on server ({status_msg})... Click REFRESH OUTPUT after completion."
-                progress(0.15 + (0.75 * ratio), desc=status_msg)
-
-    if is_stopping():
-        try:
-            shutil.rmtree(temp_dir)
-            shutil.rmtree(swapped_dir)
-        except Exception:
-            pass
-        clear_face_cache()
-        free_memory()
-        end_process()
-        return None, None, "Processing cancelled by user."
-
-    # Stitch video back
-    progress(0.92, desc="Stitching frames with FFmpeg...")
-    final_video = os.path.join(output_dir, f"swapped_{target_name}.mp4")
-    temp_vid = frames_to_video_ffmpeg(
-        swapped_dir,
-        final_video,
-        real_fps,
-        video_encoder=output_video_encoder,
-        video_preset=output_video_preset,
-        video_quality=output_video_quality
+    args = (
+        source_files,
+        target_file,
+        preview_frame_index,
+        output_custom_path,
+        output_video_fps,
+        output_video_quality,
+        output_video_encoder,
+        output_video_preset,
+        trim_start,
+        trim_end,
+        swapper_model,
+        swapper_weight,
+        pixel_boost,
+        detector_model,
+        detector_size,
+        detector_score,
+        detector_angles,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        landmarker_model,
+        landmarker_score,
+        face_selector_mode,
+        face_selector_order,
+        face_selector_position,
+        reference_face_distance,
+        mask_types,
+        mask_blur,
+        mask_padding_top,
+        mask_padding_right,
+        mask_padding_bottom,
+        mask_padding_left,
+        occluder_model,
+        mask_areas,
+        mask_regions,
+        execution_providers,
+        execution_thread_count,
+        precision_mode,
     )
-
-    # Sync Audio
-    progress(0.97, desc="Synchronizing audio track...")
-    total_orig_frames, orig_fps, _, _ = get_video_info(target_file)
-    s_sec = frame_to_sec(int(trim_start), orig_fps)
-
-    cmd_audio = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", temp_vid,
-        "-ss", str(s_sec), "-i", target_file,
-        "-map", "0:v", "-map", "1:a?",
-        "-c:v", "copy", "-c:a", "aac",
-        "-shortest",
-        final_video
-    ]
-    subprocess.run(cmd_audio)
-
-    # Cleanup
     try:
-        shutil.rmtree(temp_dir)
-        shutil.rmtree(swapped_dir)
-        if os.path.exists(temp_vid):
-            os.remove(temp_vid)
-    except Exception:
-        pass
+        if _uses_zerogpu(execution_providers):
+            out_path, out_type, log_text = _run_batch_swap_zerogpu(*args)
+        else:
+            out_path, out_type, log_text = _run_batch_swap_impl(*args, progress=progress)
+    finally:
+        end_process()
 
-    clear_face_cache()
-    free_memory()
-    end_process()
-
-    total_time = time.time() - start_time
-    avg_fps = total_frames / max(total_time, 0.001)
-    out_vid_name = os.path.basename(final_video)
-    print(f"[PROCESS] Processing to video succeeded: '{out_vid_name}' in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)")
-    dl_prefix = "\n".join(download_logs) + "\n" if download_logs else ""
-    log_text = dl_prefix + f"Processing to video succeeded in {total_time:.2f} seconds (Average: {avg_fps:.2f} FPS)\nSaved: {out_vid_name}"
+    if out_path and out_type == "image":
+        _LIVE_STATUS_TEXT = log_text
+        _save_last_run_state(out_path, "image", log_text)
+        return gr.update(value=out_path, visible=True), gr.update(value=None, visible=False), log_text
+    if out_path and out_type == "video":
+        _LIVE_STATUS_TEXT = log_text
+        _save_last_run_state(out_path, "video", log_text)
+        return gr.update(value=None, visible=False), gr.update(value=out_path, visible=True), log_text
     _LIVE_STATUS_TEXT = log_text
-    _save_last_run_state(final_video, "video", log_text)
-
-    return gr.update(value=None, visible=False), gr.update(value=final_video, visible=True), log_text
+    return None, None, log_text
 
 
 # -----------------------------------------
@@ -1088,7 +1337,7 @@ def get_theme_palette(selected_providers: Optional[List[str]] = None) -> Tuple[g
     providers = selected_providers if selected_providers is not None else get_default_execution_provider_choices()
     normalized = [str(p).strip().lower() for p in (providers or []) if p]
 
-    if any(p in ("cuda", "tensorrt") for p in normalized):
+    if any(p in ("zerogpu", "cuda", "tensorrt") for p in normalized):
         return gr.themes.colors.green, "#16a34a", "#15803d"
     if any(p in ("directml", "directx") for p in normalized):
         return gr.themes.colors.orange, "#ea580c", "#c2410c"
@@ -1298,7 +1547,8 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                 precision_mode = gr.Dropdown(
                     label="PRECISION MODE",
                     choices=default_precision_choices,
-                    value=default_precision_value
+                    value=default_precision_value,
+                    visible=_uses_openvino(default_exec_providers)
                 )
                 execution_thread_count = gr.Slider(
                     label="EXECUTION THREAD COUNT",
@@ -1570,6 +1820,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         current_precision: str,
         current_swapper_model: str
     ):
+        show_precision = _uses_openvino(selected_providers)
         prec_choices = get_precision_mode_choices(selected_providers)
         prec_value = current_precision if current_precision in prec_choices else prec_choices[0]
         model_choices = get_swapper_model_choices(selected_providers)
@@ -1580,7 +1831,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         else:
             model_value = "hyperswap_1a_256"
         return (
-            gr.update(choices=prec_choices, value=prec_value),
+            gr.update(choices=prec_choices, value=prec_value, visible=show_precision),
             gr.update(value=get_hw_banner_text(selected_providers, prec_value)),
             gr.update(choices=model_choices, value=model_value),
             build_dynamic_theme_style(selected_providers),
@@ -1965,17 +2216,23 @@ if __name__ == "__main__":
     
     print("[INIT] Preloading face analyser models (Detector, Landmarker, Fan 68/5, Recognizer)...")
     try:
-        preload_face_analyser(landmarker_model="hrffa")
+        # On ZeroGPU, avoid initializing CUDA on the CPU host process before @spaces.GPU forks
+        preload_providers = ["CPUExecutionProvider"] if is_huggingface_zerogpu() else None
+        preload_face_analyser(landmarker_model="hrffa", providers=preload_providers)
         print("[INIT] Face analyser models preloaded successfully!")
     except Exception as e:
         print(f"[INIT] Note: Face analyser models will load on first inference ({e})")
 
     is_in_colab = is_colab()
     is_in_hf = is_huggingface_space()
+    is_in_zerogpu = is_huggingface_zerogpu()
     if is_in_colab:
         setup_colab_keepalive()
         share_mode = True
         print("[LAUNCH] Google Colab detected: Automatic keep-alive and public sharing enabled.")
+    elif is_in_zerogpu:
+        share_mode = False
+        print("[LAUNCH] Hugging Face ZeroGPU Space detected: @spaces.GPU dynamic allocation enabled.")
     elif is_in_hf:
         share_mode = False
         print("[LAUNCH] Hugging Face Space detected: Running CPU-friendly mode on Space port.")
