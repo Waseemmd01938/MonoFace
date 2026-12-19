@@ -285,6 +285,14 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'size': (128, 128),
         'vendor': 'InsightFace'
     },
+    'inswapper_128_int8': {
+        'category': 'face_swapper',
+        'file': 'inswapper_128_int8.onnx',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (128, 128),
+        'vendor': 'InsightFace'
+    },
     'hyperswap_1a_256': {
         'category': 'face_swapper',
         'file': 'hyperswap_1a_256.onnx',

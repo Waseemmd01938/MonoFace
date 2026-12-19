@@ -59,6 +59,7 @@ ALL_SWAPPER_MODELS = [
     "hyperswap_1c_256",
     "hyperswap_1c_256_int8",
     "inswapper_128_fp16",
+    "inswapper_128_int8",
     "inswapper_128",
     "simswap_256",
     "simswap_512_unofficial",

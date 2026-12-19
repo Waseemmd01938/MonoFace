@@ -60,6 +60,14 @@ SWAPPER_CONFIGS: Dict[str, Dict[str, Any]] = {
         'mean': [0.0, 0.0, 0.0],
         'std': [1.0, 1.0, 1.0]
     },
+    'inswapper_128_int8': {
+        'file': 'inswapper_128_int8.onnx',
+        'type': 'inswapper',
+        'template': 'arcface_128',
+        'size': (128, 128),
+        'mean': [0.0, 0.0, 0.0],
+        'std': [1.0, 1.0, 1.0]
+    },
     'hyperswap_1a_256': {
         'file': 'hyperswap_1a_256.onnx',
         'type': 'hyperswap',
