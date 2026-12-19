@@ -22,9 +22,9 @@ pinned: false
 #### `🎬 STUDIO` Tab (3-Column Workspace)
 - **Left Column — Models, Hardware & Output Settings:**
   - **Hardware Banner & Dynamic Theme:** Displays the active execution provider and updates UI accent colors by backend (`Green` for CUDA/TensorRT/ZeroGPU, `Orange` for DirectML, `Blue` for OpenVINO, `Gray` for CPU).
-  - **Face Swapper Model:** Choose from `alphaface_256`, `hyperswap_1a_256`, `hyperswap_1b_256`, `hyperswap_1c_256`, `inswapper_128`, `inswapper_128_fp16` (automatically hidden when OpenVINO is selected), `simswap_256`, and `simswap_512_unofficial`.
+  - **Face Swapper Model:** Choose from `alphaface_256`, `alphaface_256_fp16`, `alphaface_256_int8`, `hyperswap_1a_256`, `hyperswap_1a_256_int8`, `hyperswap_1b_256`, `hyperswap_1b_256_int8`, `hyperswap_1c_256`, `hyperswap_1c_256_int8`, `inswapper_128`, `inswapper_128_fp16`, `simswap_256`, and `simswap_512_unofficial`.
   - **Face Swapper Pixel Boost & Weight:** Defaults to `none` and filters boost resolutions strictly larger than the selected model's native size (`128x128` through `1024x1024`), alongside blend weight (`0.0`–`1.0`).
-  - **Execution Providers & Precision Mode:** Dynamically detects supported ONNX Runtime backends (`zerogpu`, `cuda`, `tensorrt`, `directml`, `openvino-gpu` only when an OpenVINO GPU device is available, `openvino-cpu`, `cpu`) and thread count. `PRECISION MODE` (`ACCURACY`, `FP16`, `FP32` for GPU; `ACCURACY`, `FP32` for CPU) appears only when an OpenVINO provider is selected.
+  - **Execution Providers:** Dynamically detects supported ONNX Runtime backends (`zerogpu`, `cuda`, `tensorrt`, `directml`, `openvino-gpu` only when an OpenVINO GPU device is available, `openvino-cpu`, `cpu`) and thread count.
   - **Output Video Configuration:** Configure encoder (`libx264`, `libx265`, `h264_nvenc`, `hevc_nvenc`), preset, quality, FPS, and `OUTPUT PATH` (defaults to `Outputs/`).
 
 - **Center Column — Inputs, Output & Execution:**

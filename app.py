@@ -34,7 +34,6 @@ from Face.modules.face_swapper import SWAPPER_CONFIGS
 from Face.modules.model_store import (
     get_available_execution_provider_choices,
     get_default_execution_provider_choices,
-    get_precision_mode_choices,
     is_huggingface_space,
     is_huggingface_zerogpu,
     is_openvino_gpu_supported,
@@ -51,22 +50,23 @@ ALL_PIXEL_BOOST_OPTIONS = ["128x128", "256x256", "384x384", "512x512", "768x768"
 
 ALL_SWAPPER_MODELS = [
     "alphaface_256",
+    "alphaface_256_fp16",
+    "alphaface_256_int8",
     "hyperswap_1a_256",
+    "hyperswap_1a_256_int8",
+    "hyperswap_1b_256",
+    "hyperswap_1b_256_int8",
+    "hyperswap_1c_256",
+    "hyperswap_1c_256_int8",
     "inswapper_128_fp16",
     "inswapper_128",
-    "hyperswap_1b_256",
-    "hyperswap_1c_256",
     "simswap_256",
     "simswap_512_unofficial",
 ]
 
 
 def get_swapper_model_choices(selected_providers: Optional[List[str]] = None) -> List[str]:
-    """Hides inswapper_128_fp16 when an OpenVINO execution provider is active."""
-    selected = {str(p).strip().lower() for p in (selected_providers or []) if p}
-    uses_openvino = any(p.startswith("openvino") for p in selected)
-    if uses_openvino:
-        return [m for m in ALL_SWAPPER_MODELS if m != "inswapper_128_fp16"]
+    """Returns all available swapper models (including inswapper_128_fp16 under OpenVINO)."""
     return list(ALL_SWAPPER_MODELS)
 
 
@@ -358,13 +358,18 @@ def create_pipeline(
     # Pre-quantized / normalization-sensitive swapper models (e.g. inswapper_128_fp16, alphaface_256)
     # overflow under forced OpenVINO GPU FP16; preserve native tensor precision via ACCURACY mode.
     swapper_precision = precision_mode
+    model_lower = swapper_model.lower()
     if (
-        swapper_model.lower() in ("inswapper_128_fp16", "alphaface_256")
+        (
+            model_lower in ("inswapper_128_fp16", "alphaface_256")
+            or model_lower.endswith("_fp16")
+            or model_lower.endswith("_int8")
+        )
         and (precision_mode or "").upper() == "FP16"
         and any(isinstance(p, tuple) and p[0] == "OpenVINOExecutionProvider" and p[1].get("device_type") == "GPU" for p in providers)
     ):
         swapper_precision = "ACCURACY"
-        print(f"[SWAPPER] '{swapper_model}' overflows under forced OpenVINO GPU FP16; using 'ACCURACY' precision for swapper.")
+        print(f"[SWAPPER] '{swapper_model}' preserves native precision under OpenVINO GPU FP16; using 'ACCURACY' precision for swapper.")
 
     swapper_providers = (
         providers
@@ -1608,8 +1613,6 @@ def get_facefusion_head() -> str:
 with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     exec_provider_choices = get_available_execution_provider_choices()
     default_exec_providers = get_default_execution_provider_choices()
-    default_precision_choices = get_precision_mode_choices(default_exec_providers)
-    default_precision_value = default_precision_choices[0]
     cpu_cores = os.cpu_count() or 4
     theme_style_html = gr.HTML(
         value=build_dynamic_theme_style(default_exec_providers),
@@ -1629,7 +1632,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                     # About Banner
                     with gr.Group():
                         gr.Button(value="MonoFace Studio Pro", variant="primary")
-                        hw_banner = gr.Button(value=get_hw_banner_text(default_exec_providers, default_precision_value), size="sm")
+                        hw_banner = gr.Button(value=get_hw_banner_text(default_exec_providers), size="sm")
 
                     # Face Swapper Model Options
                     with gr.Group():
@@ -1657,12 +1660,6 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
                             label="EXECUTION PROVIDERS",
                             choices=exec_provider_choices,
                             value=default_exec_providers
-                        )
-                        precision_mode = gr.Dropdown(
-                            label="PRECISION MODE",
-                            choices=default_precision_choices,
-                            value=default_precision_value,
-                            visible=_uses_openvino(default_exec_providers)
                         )
                         execution_thread_count = gr.Slider(
                             label="EXECUTION THREAD COUNT",
@@ -1976,38 +1973,20 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
     # -------------------------------------------------------------
     def on_execution_providers_change(
         selected_providers: List[str],
-        current_precision: str,
         current_swapper_model: str
     ):
-        show_precision = _uses_openvino(selected_providers)
-        prec_choices = get_precision_mode_choices(selected_providers)
-        prec_value = current_precision if current_precision in prec_choices else prec_choices[0]
         model_choices = get_swapper_model_choices(selected_providers)
-        if current_swapper_model == "inswapper_128_fp16" and "inswapper_128_fp16" not in model_choices:
-            model_value = "inswapper_128"
-        elif current_swapper_model in model_choices:
-            model_value = current_swapper_model
-        else:
-            model_value = "hyperswap_1a_256"
+        model_value = current_swapper_model if current_swapper_model in model_choices else "hyperswap_1a_256"
         return (
-            gr.update(choices=prec_choices, value=prec_value, visible=show_precision),
-            gr.update(value=get_hw_banner_text(selected_providers, prec_value)),
+            gr.update(value=get_hw_banner_text(selected_providers)),
             gr.update(choices=model_choices, value=model_value),
             build_dynamic_theme_style(selected_providers),
         )
 
-    def on_precision_mode_change(selected_providers: List[str], current_precision: str):
-        return gr.update(value=get_hw_banner_text(selected_providers, current_precision))
-
     execution_providers.change(
         fn=on_execution_providers_change,
-        inputs=[execution_providers, precision_mode, swapper_model],
-        outputs=[precision_mode, hw_banner, swapper_model, theme_style_html]
-    )
-    precision_mode.change(
-        fn=on_precision_mode_change,
-        inputs=[execution_providers, precision_mode],
-        outputs=[hw_banner]
+        inputs=[execution_providers, swapper_model],
+        outputs=[hw_banner, swapper_model, theme_style_html]
     )
 
     def update_pixel_boost_options(model_name: str, current_pixel_boost: str):
@@ -2073,8 +2052,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         face_selector_position,
         face_selector_mode,
         execution_providers,
-        execution_thread_count,
-        precision_mode
+        execution_thread_count
     ]
 
     def on_reference_gallery_select(evt: gr.SelectData):
@@ -2140,8 +2118,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         mask_regions,
         preview_mode,
         execution_providers,
-        execution_thread_count,
-        precision_mode
+        execution_thread_count
     ]
 
     # Manual preview refresh trigger (prevents Colab disconnects from heavy auto-refreshing)
@@ -2190,8 +2167,7 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         mask_areas,
         mask_regions,
         execution_providers,
-        execution_thread_count,
-        precision_mode
+        execution_thread_count
     ]
 
     def on_source_change(files):

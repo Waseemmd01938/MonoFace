@@ -6,6 +6,11 @@ Derived from FaceFusion asset distribution infrastructure.
 from typing import Dict, List, Optional, Tuple, Any
 
 DOWNLOAD_PROVIDERS: Dict[str, Dict[str, Any]] = {
+    'monoface_github': {
+        'urls': [
+            'https://github.com/Waseemmd01938/MonoFace/releases/download/{tag}/{file_name}'
+        ]
+    },
     'github': {
         'urls': [
             'https://github.com/facefusion/facefusion-assets/releases/download/{tag}/{file_name}'
@@ -239,6 +244,23 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'alphaface_256.onnx',
         'hash_file': 'alphaface_256.hash',
         'tag': 'models-3.9.0',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'vendor': 'AlphaFace'
+    },
+    'alphaface_256_fp16': {
+        'category': 'face_swapper',
+        'file': 'alphaface_256_fp16.onnx',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'vendor': 'AlphaFace'
+    },
+    'alphaface_256_int8': {
+        'category': 'face_swapper',
+        'file': 'alphaface_256_int8.onnx',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (256, 256),
         'vendor': 'AlphaFace'
@@ -248,6 +270,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'inswapper_128.onnx',
         'hash_file': 'inswapper_128.hash',
         'tag': 'models-3.0.0',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (128, 128),
         'vendor': 'InsightFace'
@@ -257,6 +280,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'inswapper_128_fp16.onnx',
         'hash_file': 'inswapper_128_fp16.hash',
         'tag': 'models-3.0.0',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (128, 128),
         'vendor': 'InsightFace'
@@ -266,6 +290,15 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'hyperswap_1a_256.onnx',
         'hash_file': 'hyperswap_1a_256.hash',
         'tag': 'models-3.3.0',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'vendor': 'FaceFusion'
+    },
+    'hyperswap_1a_256_int8': {
+        'category': 'face_swapper',
+        'file': 'hyperswap_1a_256_int8.onnx',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (256, 256),
         'vendor': 'FaceFusion'
@@ -275,6 +308,15 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'hyperswap_1b_256.onnx',
         'hash_file': 'hyperswap_1b_256.hash',
         'tag': 'models-3.3.0',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'vendor': 'FaceFusion'
+    },
+    'hyperswap_1b_256_int8': {
+        'category': 'face_swapper',
+        'file': 'hyperswap_1b_256_int8.onnx',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (256, 256),
         'vendor': 'FaceFusion'
@@ -284,6 +326,15 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         'file': 'hyperswap_1c_256.onnx',
         'hash_file': 'hyperswap_1c_256.hash',
         'tag': 'models-3.3.0',
+        'custom_tag': 'models-v1.0',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'vendor': 'FaceFusion'
+    },
+    'hyperswap_1c_256_int8': {
+        'category': 'face_swapper',
+        'file': 'hyperswap_1c_256_int8.onnx',
+        'custom_tag': 'models-v1.0',
         'template': 'arcface_128',
         'size': (256, 256),
         'vendor': 'FaceFusion'
@@ -539,12 +590,17 @@ def get_model_download_urls(model_key_or_file: str) -> List[str]:
     entry = get_model_entry(model_key_or_file)
     if not entry:
         raise ValueError(f"Unknown model: {model_key_or_file}")
-    return get_all_candidate_urls(entry['tag'], entry['file'])
+    urls: List[str] = []
+    if entry.get('custom_tag'):
+        urls.append(resolve_download_url(entry['custom_tag'], entry['file'], 'monoface_github'))
+    if entry.get('tag'):
+        urls.extend(get_all_candidate_urls(entry['tag'], entry['file']))
+    return urls
 
 
 def get_hash_download_urls(model_key_or_file: str) -> List[str]:
     """Returns candidate download URLs for the corresponding model hash file."""
     entry = get_model_entry(model_key_or_file)
-    if not entry or not entry.get('hash_file'):
+    if not entry or not entry.get('hash_file') or not entry.get('tag'):
         return []
     return get_all_candidate_urls(entry['tag'], entry['hash_file'])

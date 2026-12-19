@@ -28,6 +28,22 @@ SWAPPER_CONFIGS: Dict[str, Dict[str, Any]] = {
         'mean': [0.0, 0.0, 0.0],
         'std': [1.0, 1.0, 1.0]
     },
+    'alphaface_256_fp16': {
+        'file': 'alphaface_256_fp16.onnx',
+        'type': 'alphaface',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'mean': [0.0, 0.0, 0.0],
+        'std': [1.0, 1.0, 1.0]
+    },
+    'alphaface_256_int8': {
+        'file': 'alphaface_256_int8.onnx',
+        'type': 'alphaface',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'mean': [0.0, 0.0, 0.0],
+        'std': [1.0, 1.0, 1.0]
+    },
     'inswapper_128': {
         'file': 'inswapper_128.onnx',
         'type': 'inswapper',
@@ -52,6 +68,14 @@ SWAPPER_CONFIGS: Dict[str, Dict[str, Any]] = {
         'mean': [0.5, 0.5, 0.5],
         'std': [0.5, 0.5, 0.5]
     },
+    'hyperswap_1a_256_int8': {
+        'file': 'hyperswap_1a_256_int8.onnx',
+        'type': 'hyperswap',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'mean': [0.5, 0.5, 0.5],
+        'std': [0.5, 0.5, 0.5]
+    },
     'hyperswap_1b_256': {
         'file': 'hyperswap_1b_256.onnx',
         'type': 'hyperswap',
@@ -60,8 +84,24 @@ SWAPPER_CONFIGS: Dict[str, Dict[str, Any]] = {
         'mean': [0.5, 0.5, 0.5],
         'std': [0.5, 0.5, 0.5]
     },
+    'hyperswap_1b_256_int8': {
+        'file': 'hyperswap_1b_256_int8.onnx',
+        'type': 'hyperswap',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'mean': [0.5, 0.5, 0.5],
+        'std': [0.5, 0.5, 0.5]
+    },
     'hyperswap_1c_256': {
         'file': 'hyperswap_1c_256.onnx',
+        'type': 'hyperswap',
+        'template': 'arcface_128',
+        'size': (256, 256),
+        'mean': [0.5, 0.5, 0.5],
+        'std': [0.5, 0.5, 0.5]
+    },
+    'hyperswap_1c_256_int8': {
+        'file': 'hyperswap_1c_256_int8.onnx',
         'type': 'hyperswap',
         'template': 'arcface_128',
         'size': (256, 256),
