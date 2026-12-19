@@ -7,14 +7,16 @@ and cache deallocation helpers.
 from typing import Any, Dict, List, Optional, Tuple
 import gc
 import os
+import sys
 
-try:
-    import openvino  # Registers OpenVINO runtime DLL directories on Windows
-    import openvino.utils as _ov_utils
-    if hasattr(_ov_utils, 'add_openvino_libs_to_path'):
-        _ov_utils.add_openvino_libs_to_path()
-except Exception:
-    pass
+if sys.platform == "win32":
+    try:
+        import openvino  # Registers OpenVINO runtime DLL directories on Windows
+        import openvino.utils as _ov_utils
+        if hasattr(_ov_utils, 'add_openvino_libs_to_path'):
+            _ov_utils.add_openvino_libs_to_path()
+    except Exception:
+        pass
 
 import onnxruntime
 

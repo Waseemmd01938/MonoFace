@@ -13,13 +13,14 @@ import gradio as gr
 from gradio.themes import Size
 import numpy as np
 
-try:
-    import openvino  # Registers OpenVINO runtime DLL directories on Windows
-    import openvino.utils as _ov_utils
-    if hasattr(_ov_utils, "add_openvino_libs_to_path"):
-        _ov_utils.add_openvino_libs_to_path()
-except Exception:
-    pass
+if sys.platform == "win32":
+    try:
+        import openvino  # Registers OpenVINO runtime DLL directories on Windows
+        import openvino.utils as _ov_utils
+        if hasattr(_ov_utils, "add_openvino_libs_to_path"):
+            _ov_utils.add_openvino_libs_to_path()
+    except Exception:
+        pass
 
 import onnxruntime
 from tqdm import tqdm
