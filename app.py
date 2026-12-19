@@ -868,6 +868,118 @@ def restore_latest_output():
     )
 
 
+FILES_PAGE_SIZE = 3
+
+
+def _format_file_size(size_bytes: int) -> str:
+    """Formats a byte count as a compact human-readable string."""
+    size = float(max(0, size_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{size:.2f} GB"
+
+
+def list_previous_output_files(output_dir: Optional[str] = None) -> List[str]:
+    """Lists generated image and video files from the output directory, newest first."""
+    target_dir = output_dir.strip() if output_dir and output_dir.strip() else DEFAULT_OUTPUT_DIR
+    if not os.path.isdir(target_dir):
+        return []
+    media_exts = set(IMAGE_EXTS + VIDEO_EXTS)
+    entries: List[Tuple[float, str]] = []
+    try:
+        for name in os.listdir(target_dir):
+            full_path = os.path.join(target_dir, name)
+            if not os.path.isfile(full_path):
+                continue
+            _, ext = safe_filename(full_path)
+            if ext in media_exts:
+                entries.append((os.path.getmtime(full_path), full_path))
+    except Exception:
+        return []
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in entries]
+
+
+def get_files_page(page: int = 1, output_dir: Optional[str] = None) -> List[Any]:
+    """Builds Gradio UI updates for a paginated slice (3 items per page) of previous output files."""
+    files = list_previous_output_files(output_dir)
+    total_files = len(files)
+    total_pages = max(1, (total_files + FILES_PAGE_SIZE - 1) // FILES_PAGE_SIZE)
+
+    try:
+        req_page = int(page)
+    except (TypeError, ValueError):
+        req_page = 1
+    current_page = min(max(1, req_page), total_pages)
+
+    start_idx = (current_page - 1) * FILES_PAGE_SIZE
+    end_idx = min(start_idx + FILES_PAGE_SIZE, total_files)
+    page_files = files[start_idx:end_idx]
+
+    if total_files == 0:
+        summary_text = "No previous output files found yet."
+    else:
+        summary_text = (
+            f"Showing **{start_idx + 1}–{end_idx}** of **{total_files}** output file(s) "
+            f"• Page **{current_page} / {total_pages}**"
+        )
+
+    page_label = f"<div style='text-align:center;font-weight:600;'>Page {current_page} of {total_pages}</div>"
+    prev_upd = gr.update(interactive=current_page > 1)
+    next_upd = gr.update(interactive=current_page < total_pages)
+
+    slot_updates: List[Any] = []
+    for idx in range(FILES_PAGE_SIZE):
+        if idx < len(page_files):
+            file_path = page_files[idx]
+            filename = os.path.basename(file_path)
+            _, ext = safe_filename(file_path)
+            try:
+                size_str = _format_file_size(os.path.getsize(file_path))
+                mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(file_path)))
+            except Exception:
+                size_str = "Unknown size"
+                mtime_str = ""
+            is_video = ext in VIDEO_EXTS
+            kind_label = "🎞️ Video" if is_video else "🖼️ Image"
+            info_text = f"**{filename}**\n\n{kind_label} • {size_str}" + (f" • {mtime_str}" if mtime_str else "")
+            slot_updates.extend([
+                gr.update(visible=True),
+                gr.update(value=info_text),
+                gr.update(value=None, visible=False) if is_video else gr.update(value=file_path, visible=True),
+                gr.update(value=file_path, visible=True) if is_video else gr.update(value=None, visible=False),
+                gr.update(value=file_path, label="⬇ Download", visible=True),
+            ])
+        else:
+            slot_updates.extend([
+                gr.update(visible=False),
+                gr.update(value=""),
+                gr.update(value=None, visible=False),
+                gr.update(value=None, visible=False),
+                gr.update(value=None, visible=False),
+            ])
+
+    return [current_page, summary_text, page_label, prev_upd, next_upd] + slot_updates
+
+
+def go_prev_files_page(current_page: int, output_dir: Optional[str] = None) -> List[Any]:
+    return get_files_page((current_page or 1) - 1, output_dir)
+
+
+def go_next_files_page(current_page: int, output_dir: Optional[str] = None) -> List[Any]:
+    return get_files_page((current_page or 1) + 1, output_dir)
+
+
+def refresh_files_tab(current_page: int, output_dir: Optional[str] = None) -> List[Any]:
+    return get_files_page(current_page or 1, output_dir)
+
+
+def reset_files_tab_to_first_page(output_dir: Optional[str] = None) -> List[Any]:
+    return get_files_page(1, output_dir)
+
+
 # -----------------------------------------
 # 4) Main Batch Execution Function
 # -----------------------------------------
@@ -1504,313 +1616,360 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         elem_classes=["monoface-theme-style"]
     )
 
-    # 3-Column Layout following FaceFusion architecture (scale=4, scale=4, scale=7)
-    with gr.Row():
+    with gr.Tabs() as main_tabs:
+        with gr.Tab("🎬 STUDIO", id="studio_tab") as studio_tab:
+            # 3-Column Layout following FaceFusion architecture (scale=4, scale=4, scale=7)
+            with gr.Row():
 
-        # =========================================================
-        # COLUMN 1 (scale=4): Models & System Configuration
-        # =========================================================
-        with gr.Column(scale=4):
+                # =========================================================
+                # COLUMN 1 (scale=4): Models & System Configuration
+                # =========================================================
+                with gr.Column(scale=4):
             
-            # About Banner
-            with gr.Group():
-                gr.Button(value="MonoFace Studio Pro", variant="primary")
-                hw_banner = gr.Button(value=get_hw_banner_text(default_exec_providers, default_precision_value), size="sm")
+                    # About Banner
+                    with gr.Group():
+                        gr.Button(value="MonoFace Studio Pro", variant="primary")
+                        hw_banner = gr.Button(value=get_hw_banner_text(default_exec_providers, default_precision_value), size="sm")
 
-            # Face Swapper Model Options
-            with gr.Group():
-                swapper_model = gr.Dropdown(
-                    label="FACE SWAPPER MODEL",
-                    choices=get_swapper_model_choices(default_exec_providers),
-                    value="hyperswap_1a_256"
-                )
-                pixel_boost = gr.Dropdown(
-                    label="FACE SWAPPER PIXEL BOOST",
-                    choices=get_pixel_boost_choices("hyperswap_1a_256"),
-                    value="none"
-                )
-                swapper_weight = gr.Slider(
-                    label="FACE SWAPPER WEIGHT",
-                    minimum=0.0,
-                    maximum=1.0,
-                    value=0.5,
-                    step=0.05
-                )
+                    # Face Swapper Model Options
+                    with gr.Group():
+                        swapper_model = gr.Dropdown(
+                            label="FACE SWAPPER MODEL",
+                            choices=get_swapper_model_choices(default_exec_providers),
+                            value="hyperswap_1a_256"
+                        )
+                        pixel_boost = gr.Dropdown(
+                            label="FACE SWAPPER PIXEL BOOST",
+                            choices=get_pixel_boost_choices("hyperswap_1a_256"),
+                            value="none"
+                        )
+                        swapper_weight = gr.Slider(
+                            label="FACE SWAPPER WEIGHT",
+                            minimum=0.0,
+                            maximum=1.0,
+                            value=0.5,
+                            step=0.05
+                        )
 
-            # Execution Providers Box (FaceFusion style)
-            with gr.Group():
-                execution_providers = gr.CheckboxGroup(
-                    label="EXECUTION PROVIDERS",
-                    choices=exec_provider_choices,
-                    value=default_exec_providers
-                )
-                precision_mode = gr.Dropdown(
-                    label="PRECISION MODE",
-                    choices=default_precision_choices,
-                    value=default_precision_value,
-                    visible=_uses_openvino(default_exec_providers)
-                )
-                execution_thread_count = gr.Slider(
-                    label="EXECUTION THREAD COUNT",
-                    minimum=1,
-                    maximum=max(32, cpu_cores),
-                    value=min(8, cpu_cores),
-                    step=1
-                )
+                    # Execution Providers Box (FaceFusion style)
+                    with gr.Group():
+                        execution_providers = gr.CheckboxGroup(
+                            label="EXECUTION PROVIDERS",
+                            choices=exec_provider_choices,
+                            value=default_exec_providers
+                        )
+                        precision_mode = gr.Dropdown(
+                            label="PRECISION MODE",
+                            choices=default_precision_choices,
+                            value=default_precision_value,
+                            visible=_uses_openvino(default_exec_providers)
+                        )
+                        execution_thread_count = gr.Slider(
+                            label="EXECUTION THREAD COUNT",
+                            minimum=1,
+                            maximum=max(32, cpu_cores),
+                            value=min(8, cpu_cores),
+                            step=1
+                        )
 
-            # Output Options
-            with gr.Group():
-                output_video_encoder = gr.Dropdown(
-                    label="OUTPUT VIDEO ENCODER",
-                    choices=["libx264", "libx265", "h264_nvenc", "hevc_nvenc"],
-                    value="libx264"
-                )
-                output_video_preset = gr.Dropdown(
-                    label="OUTPUT VIDEO PRESET",
-                    choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"],
-                    value="veryfast"
-                )
-                output_video_quality = gr.Slider(
-                    label="OUTPUT VIDEO QUALITY",
-                    minimum=0,
-                    maximum=100,
-                    value=80,
-                    step=1
-                )
-                output_video_fps = gr.Slider(
-                    label="OUTPUT VIDEO FPS",
-                    minimum=0,
-                    maximum=120,
-                    value=0,
-                    step=0.01
-                )
-                output_path_input = gr.Textbox(
-                    label="OUTPUT PATH",
-                    value=os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
-                )
+                    # Output Options
+                    with gr.Group():
+                        output_video_encoder = gr.Dropdown(
+                            label="OUTPUT VIDEO ENCODER",
+                            choices=["libx264", "libx265", "h264_nvenc", "hevc_nvenc"],
+                            value="libx264"
+                        )
+                        output_video_preset = gr.Dropdown(
+                            label="OUTPUT VIDEO PRESET",
+                            choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"],
+                            value="veryfast"
+                        )
+                        output_video_quality = gr.Slider(
+                            label="OUTPUT VIDEO QUALITY",
+                            minimum=0,
+                            maximum=100,
+                            value=80,
+                            step=1
+                        )
+                        output_video_fps = gr.Slider(
+                            label="OUTPUT VIDEO FPS",
+                            minimum=0,
+                            maximum=120,
+                            value=0,
+                            step=0.01
+                        )
+                        output_path_input = gr.Textbox(
+                            label="OUTPUT PATH",
+                            value=os.path.join(os.path.dirname(os.path.abspath(__file__)), "Outputs")
+                        )
 
-        # =========================================================
-        # COLUMN 2 (scale=4): Source, Target, Output, Terminal & Runner
-        # =========================================================
-        with gr.Column(scale=4):
+                # =========================================================
+                # COLUMN 2 (scale=4): Source, Target, Output, Terminal & Runner
+                # =========================================================
+                with gr.Column(scale=4):
             
-            # Source Box
-            with gr.Group():
-                src_files = gr.File(
-                    label="SOURCE",
-                    file_count="multiple",
-                    type="filepath",
-                    file_types=["image"]
-                )
-                src_image_preview = gr.Image(
-                    show_label=False,
-                    visible=False,
-                    interactive=False
-                )
+                    # Source Box
+                    with gr.Group():
+                        src_files = gr.File(
+                            label="SOURCE",
+                            file_count="multiple",
+                            type="filepath",
+                            file_types=["image"]
+                        )
+                        src_image_preview = gr.Image(
+                            show_label=False,
+                            visible=False,
+                            interactive=False
+                        )
 
-            # Target Box
-            with gr.Group():
-                tgt_file = gr.File(
-                    label="TARGET",
-                    file_count="single",
-                    type="filepath",
-                    file_types=["image", "video"]
-                )
-                tgt_image_preview = gr.Image(
-                    show_label=False,
-                    visible=False,
-                    interactive=False
-                )
-                tgt_video_preview = gr.Video(
-                    show_label=False,
-                    visible=False,
-                    interactive=False
-                )
+                    # Target Box
+                    with gr.Group():
+                        tgt_file = gr.File(
+                            label="TARGET",
+                            file_count="single",
+                            type="filepath",
+                            file_types=["image", "video"]
+                        )
+                        tgt_image_preview = gr.Image(
+                            show_label=False,
+                            visible=False,
+                            interactive=False
+                        )
+                        tgt_video_preview = gr.Video(
+                            show_label=False,
+                            visible=False,
+                            interactive=False
+                        )
 
-            # Output Box
-            with gr.Group():
-                out_image = gr.Image(label="OUTPUT", visible=True)
-                out_video = gr.Video(label="OUTPUT", visible=False)
-                output_refresh_btn = gr.Button(
-                    value="🔄 REFRESH OUTPUT",
-                    variant="secondary",
-                    size="sm"
-                )
+                    # Output Box
+                    with gr.Group():
+                        out_image = gr.Image(label="OUTPUT", visible=True)
+                        out_video = gr.Video(label="OUTPUT", visible=False)
+                        output_refresh_btn = gr.Button(
+                            value="🔄 REFRESH OUTPUT",
+                            variant="secondary",
+                            size="sm"
+                        )
 
-            # Terminal Box
-            with gr.Group():
-                status_box = gr.Textbox(
-                    label="TERMINAL",
-                    value="Initialized MonoFace pipeline engine.\nReady to process. Upload source & target files.",
-                    lines=5,
-                    interactive=False
-                )
+                    # Terminal Box
+                    with gr.Group():
+                        status_box = gr.Textbox(
+                            label="TERMINAL",
+                            value="Initialized MonoFace pipeline engine.\nReady to process. Upload source & target files.",
+                            lines=5,
+                            interactive=False
+                        )
 
-            # Instant Runner
-            with gr.Group():
-                with gr.Row():
-                    run_btn = gr.Button(value="START", variant="primary", size="sm")
-                    clear_btn = gr.Button(value="CLEAR", size="sm")
+                    # Instant Runner
+                    with gr.Group():
+                        with gr.Row():
+                            run_btn = gr.Button(value="START", variant="primary", size="sm")
+                            clear_btn = gr.Button(value="CLEAR", size="sm")
 
-        # =========================================================
-        # COLUMN 3 (scale=7): Preview, Selector, Masking, Detector, Landmarker
-        # =========================================================
-        with gr.Column(scale=7):
+                # =========================================================
+                # COLUMN 3 (scale=7): Preview, Selector, Masking, Detector, Landmarker
+                # =========================================================
+                with gr.Column(scale=7):
             
-            # Preview Box
-            with gr.Group():
-                preview_output = gr.Image(label="PREVIEW", type="numpy")
-                preview_refresh_btn = gr.Button(
-                    value="🔄 REFRESH PREVIEW",
-                    variant="secondary",
-                    size="sm"
-                )
-                preview_frame_slider = gr.Slider(
-                    label="PREVIEW FRAME",
-                    minimum=0,
-                    maximum=100,
-                    value=0,
-                    step=1,
-                    visible=False
-                )
-                preview_mode = gr.Dropdown(
-                    label="PREVIEW MODE",
-                    choices=["default", "side-by-side"],
-                    value="default"
-                )
+                    # Preview Box
+                    with gr.Group():
+                        preview_output = gr.Image(label="PREVIEW", type="numpy")
+                        preview_refresh_btn = gr.Button(
+                            value="🔄 REFRESH PREVIEW",
+                            variant="secondary",
+                            size="sm"
+                        )
+                        preview_frame_slider = gr.Slider(
+                            label="PREVIEW FRAME",
+                            minimum=0,
+                            maximum=100,
+                            value=0,
+                            step=1,
+                            visible=False
+                        )
+                        preview_mode = gr.Dropdown(
+                            label="PREVIEW MODE",
+                            choices=["default", "side-by-side"],
+                            value="default"
+                        )
 
-            # Trim Frame Box
-            with gr.Group():
-                with gr.Row():
-                    trim_start = gr.Slider(label="TRIM FRAME START", minimum=0, maximum=100, value=0, step=1, visible=False)
-                    trim_end = gr.Slider(label="TRIM FRAME END", minimum=0, maximum=100, value=100, step=1, visible=False)
+                    # Trim Frame Box
+                    with gr.Group():
+                        with gr.Row():
+                            trim_start = gr.Slider(label="TRIM FRAME START", minimum=0, maximum=100, value=0, step=1, visible=False)
+                            trim_end = gr.Slider(label="TRIM FRAME END", minimum=0, maximum=100, value=100, step=1, visible=False)
 
-            # Face Selector Box
-            with gr.Group():
-                face_selector_mode = gr.Dropdown(
-                    label="FACE SELECTOR MODE",
-                    choices=["reference", "many", "one"],
-                    value="many"
-                )
-                with gr.Group(visible=True) as reference_container:
-                    ref_gallery = gr.Gallery(
-                        label="REFERENCE FACE (Click to select target face)",
-                        columns=4,
-                        height=100,
-                        allow_preview=False,
-                        object_fit="cover"
-                    )
-                    ref_status = gr.Markdown("Detected reference faces will appear here.")
-                face_selector_position = gr.State(value=0)
-                with gr.Row():
-                    face_selector_order = gr.Dropdown(
-                        label="FACE SELECTOR ORDER",
-                        choices=["large-small", "small-large", "left-right", "right-left", "top-bottom", "bottom-top", "best-worst", "worst-best"],
-                        value="large-small"
-                    )
-                    reference_face_distance = gr.Slider(
-                        label="REFERENCE FACE DISTANCE",
-                        minimum=0.0,
-                        maximum=1.0,
-                        value=0.3,
-                        step=0.05,
-                        visible=True
-                    )
+                    # Face Selector Box
+                    with gr.Group():
+                        face_selector_mode = gr.Dropdown(
+                            label="FACE SELECTOR MODE",
+                            choices=["reference", "many", "one"],
+                            value="many"
+                        )
+                        with gr.Group(visible=True) as reference_container:
+                            ref_gallery = gr.Gallery(
+                                label="REFERENCE FACE (Click to select target face)",
+                                columns=4,
+                                height=100,
+                                allow_preview=False,
+                                object_fit="cover"
+                            )
+                            ref_status = gr.Markdown("Detected reference faces will appear here.")
+                        face_selector_position = gr.State(value=0)
+                        with gr.Row():
+                            face_selector_order = gr.Dropdown(
+                                label="FACE SELECTOR ORDER",
+                                choices=["large-small", "small-large", "left-right", "right-left", "top-bottom", "bottom-top", "best-worst", "worst-best"],
+                                value="large-small"
+                            )
+                            reference_face_distance = gr.Slider(
+                                label="REFERENCE FACE DISTANCE",
+                                minimum=0.0,
+                                maximum=1.0,
+                                value=0.3,
+                                step=0.05,
+                                visible=True
+                            )
 
-            # Face Masker Box
-            with gr.Group():
-                with gr.Row():
-                    occluder_model = gr.Dropdown(
-                        label="FACE OCCLUDER MODEL",
-                        choices=["xseg_1", "xseg_2", "xseg_3"],
-                        value="xseg_1",
-                        visible=False
-                    )
-                    mask_blur = gr.Slider(
-                        label="FACE MASK BLUR",
-                        minimum=0.0,
-                        maximum=1.0,
-                        value=0.3,
-                        step=0.05,
-                        visible=True
-                    )
-                mask_types = gr.CheckboxGroup(
-                    label="FACE MASK TYPES",
-                    choices=["box", "occlusion", "area", "region"],
-                    value=["box"]
-                )
+                    # Face Masker Box
+                    with gr.Group():
+                        with gr.Row():
+                            occluder_model = gr.Dropdown(
+                                label="FACE OCCLUDER MODEL",
+                                choices=["xseg_1", "xseg_2", "xseg_3"],
+                                value="xseg_1",
+                                visible=False
+                            )
+                            mask_blur = gr.Slider(
+                                label="FACE MASK BLUR",
+                                minimum=0.0,
+                                maximum=1.0,
+                                value=0.3,
+                                step=0.05,
+                                visible=True
+                            )
+                        mask_types = gr.CheckboxGroup(
+                            label="FACE MASK TYPES",
+                            choices=["box", "occlusion", "area", "region"],
+                            value=["box"]
+                        )
                 
-                # Dynamic Mask Areas Checkbox Group (Visible when 'area' is checked in mask_types)
-                mask_areas = gr.CheckboxGroup(
-                    label="FACE MASK AREAS (Area Mode)",
-                    choices=["upper-face", "lower-face", "mouth", "eyes", "nose"],
-                    value=["upper-face", "lower-face", "mouth", "eyes", "nose"],
-                    visible=False
-                )
+                        # Dynamic Mask Areas Checkbox Group (Visible when 'area' is checked in mask_types)
+                        mask_areas = gr.CheckboxGroup(
+                            label="FACE MASK AREAS (Area Mode)",
+                            choices=["upper-face", "lower-face", "mouth", "eyes", "nose"],
+                            value=["upper-face", "lower-face", "mouth", "eyes", "nose"],
+                            visible=False
+                        )
 
-                # Dynamic Mask Regions Checkbox Group (Visible when 'region' is checked in mask_types)
-                mask_regions = gr.CheckboxGroup(
-                    label="FACE MASK REGIONS (Semantic Region Mode)",
-                    choices=["skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip"],
-                    value=["skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip"],
-                    visible=False
-                )
+                        # Dynamic Mask Regions Checkbox Group (Visible when 'region' is checked in mask_types)
+                        mask_regions = gr.CheckboxGroup(
+                            label="FACE MASK REGIONS (Semantic Region Mode)",
+                            choices=["skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip"],
+                            value=["skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "nose", "mouth", "upper-lip", "lower-lip"],
+                            visible=False
+                        )
 
-                # Box Padding Controls (Visible when 'box' is checked)
-                with gr.Group(visible=True) as mask_padding_group:
+                        # Box Padding Controls (Visible when 'box' is checked)
+                        with gr.Group(visible=True) as mask_padding_group:
+                            with gr.Row():
+                                mask_padding_top = gr.Slider(label="FACE MASK PADDING TOP", minimum=0, maximum=100, value=0, step=1)
+                                mask_padding_right = gr.Slider(label="FACE MASK PADDING RIGHT", minimum=0, maximum=100, value=0, step=1)
+                            with gr.Row():
+                                mask_padding_bottom = gr.Slider(label="FACE MASK PADDING BOTTOM", minimum=0, maximum=100, value=0, step=1)
+                                mask_padding_left = gr.Slider(label="FACE MASK PADDING LEFT", minimum=0, maximum=100, value=0, step=1)
+
+                    # Face Detector Box
+                    with gr.Group():
+                        with gr.Row():
+                            detector_model = gr.Dropdown(
+                                label="FACE DETECTOR MODEL",
+                                choices=["yolo_face", "scrfd", "retinaface", "yunet"],
+                                value="yolo_face"
+                            )
+                            detector_size = gr.Dropdown(
+                                label="FACE DETECTOR SIZE",
+                                choices=["320x320", "480x480", "512x512", "640x640", "768x768", "960x960", "1024x1024"],
+                                value="640x640"
+                            )
+                        with gr.Row():
+                            margin_top = gr.Slider(label="FACE DETECTOR MARGIN TOP", minimum=0, maximum=100, value=0, step=1)
+                            margin_right = gr.Slider(label="FACE DETECTOR MARGIN RIGHT", minimum=0, maximum=100, value=0, step=1)
+                        with gr.Row():
+                            margin_bottom = gr.Slider(label="FACE DETECTOR MARGIN BOTTOM", minimum=0, maximum=100, value=0, step=1)
+                            margin_left = gr.Slider(label="FACE DETECTOR MARGIN LEFT", minimum=0, maximum=100, value=0, step=1)
+                        detector_angles = gr.CheckboxGroup(
+                            label="FACE DETECTOR ANGLES",
+                            choices=[0, 90, 180, 270],
+                            value=[0]
+                        )
+                        detector_score = gr.Slider(
+                            label="FACE DETECTOR SCORE",
+                            minimum=0.0,
+                            maximum=1.0,
+                            value=0.5,
+                            step=0.05
+                        )
+
+                    # Face Landmarker Box
+                    with gr.Group():
+                        landmarker_model = gr.Dropdown(
+                            label="FACE LANDMARKER MODEL",
+                            choices=["2dfan4", "peppa_wutz", "hrffa"],
+                            value="hrffa"
+                        )
+                        landmarker_score = gr.Slider(
+                            label="FACE LANDMARKER SCORE",
+                            minimum=0.0,
+                            maximum=1.0,
+                            value=0.5,
+                            step=0.05
+                        )
+
+        with gr.Tab("📁 FILES", id="files_tab") as files_tab:
+            files_page_state = gr.State(value=1)
+            with gr.Column(elem_classes=["monoface-files-list"]):
+                with gr.Group():
                     with gr.Row():
-                        mask_padding_top = gr.Slider(label="FACE MASK PADDING TOP", minimum=0, maximum=100, value=0, step=1)
-                        mask_padding_right = gr.Slider(label="FACE MASK PADDING RIGHT", minimum=0, maximum=100, value=0, step=1)
+                        files_summary_md = gr.Markdown("Loading previous output files...")
+                        files_refresh_btn = gr.Button(
+                            value="🔄 REFRESH FILES",
+                            variant="secondary",
+                            size="sm"
+                        )
+
+                files_slot_components: List[Any] = []
+                for _ in range(FILES_PAGE_SIZE):
+                    with gr.Column(visible=False, elem_classes=["monoface-file-card"]) as _file_card:
+                        with gr.Group():
+                            _file_info_md = gr.Markdown("")
+                            _file_img = gr.Image(
+                                label="IMAGE PREVIEW",
+                                visible=False,
+                                interactive=False,
+                                height=360,
+                                elem_classes=["monoface-file-preview"]
+                            )
+                            _file_vid = gr.Video(
+                                label="VIDEO PREVIEW",
+                                visible=False,
+                                interactive=False,
+                                height=360,
+                                elem_classes=["monoface-file-preview"]
+                            )
+                            _file_dl = gr.DownloadButton(
+                                label="⬇ Download",
+                                variant="secondary",
+                                size="sm",
+                                visible=False
+                            )
+                    files_slot_components.extend([_file_card, _file_info_md, _file_img, _file_vid, _file_dl])
+
+                with gr.Group():
                     with gr.Row():
-                        mask_padding_bottom = gr.Slider(label="FACE MASK PADDING BOTTOM", minimum=0, maximum=100, value=0, step=1)
-                        mask_padding_left = gr.Slider(label="FACE MASK PADDING LEFT", minimum=0, maximum=100, value=0, step=1)
-
-            # Face Detector Box
-            with gr.Group():
-                with gr.Row():
-                    detector_model = gr.Dropdown(
-                        label="FACE DETECTOR MODEL",
-                        choices=["yolo_face", "scrfd", "retinaface", "yunet"],
-                        value="yolo_face"
-                    )
-                    detector_size = gr.Dropdown(
-                        label="FACE DETECTOR SIZE",
-                        choices=["320x320", "480x480", "512x512", "640x640", "768x768", "960x960", "1024x1024"],
-                        value="640x640"
-                    )
-                with gr.Row():
-                    margin_top = gr.Slider(label="FACE DETECTOR MARGIN TOP", minimum=0, maximum=100, value=0, step=1)
-                    margin_right = gr.Slider(label="FACE DETECTOR MARGIN RIGHT", minimum=0, maximum=100, value=0, step=1)
-                with gr.Row():
-                    margin_bottom = gr.Slider(label="FACE DETECTOR MARGIN BOTTOM", minimum=0, maximum=100, value=0, step=1)
-                    margin_left = gr.Slider(label="FACE DETECTOR MARGIN LEFT", minimum=0, maximum=100, value=0, step=1)
-                detector_angles = gr.CheckboxGroup(
-                    label="FACE DETECTOR ANGLES",
-                    choices=[0, 90, 180, 270],
-                    value=[0]
-                )
-                detector_score = gr.Slider(
-                    label="FACE DETECTOR SCORE",
-                    minimum=0.0,
-                    maximum=1.0,
-                    value=0.5,
-                    step=0.05
-                )
-
-            # Face Landmarker Box
-            with gr.Group():
-                landmarker_model = gr.Dropdown(
-                    label="FACE LANDMARKER MODEL",
-                    choices=["2dfan4", "peppa_wutz", "hrffa"],
-                    value="hrffa"
-                )
-                landmarker_score = gr.Slider(
-                    label="FACE LANDMARKER SCORE",
-                    minimum=0.0,
-                    maximum=1.0,
-                    value=0.5,
-                    step=0.05
-                )
+                        files_prev_btn = gr.Button(value="◀ PREVIOUS", size="sm", interactive=False)
+                        files_page_md = gr.Markdown("<div style='text-align:center;font-weight:600;'>Page 1 of 1</div>")
+                        files_next_btn = gr.Button(value="NEXT ▶", size="sm", interactive=False)
 
     # -------------------------------------------------------------
     # Dynamic Events & Callbacks
@@ -2153,6 +2312,56 @@ with gr.Blocks(title="MonoFace Studio Pro", fill_width=True) as demo:
         fn=restore_latest_output,
         inputs=None,
         outputs=[out_image, out_video, status_box],
+        show_progress="hidden"
+    )
+
+    files_tab_outputs = [
+        files_page_state,
+        files_summary_md,
+        files_page_md,
+        files_prev_btn,
+        files_next_btn,
+    ] + files_slot_components
+
+    files_prev_btn.click(
+        fn=go_prev_files_page,
+        inputs=[files_page_state, output_path_input],
+        outputs=files_tab_outputs,
+        show_progress="minimal"
+    )
+
+    files_next_btn.click(
+        fn=go_next_files_page,
+        inputs=[files_page_state, output_path_input],
+        outputs=files_tab_outputs,
+        show_progress="minimal"
+    )
+
+    files_refresh_btn.click(
+        fn=refresh_files_tab,
+        inputs=[files_page_state, output_path_input],
+        outputs=files_tab_outputs,
+        show_progress="minimal"
+    )
+
+    files_tab.select(
+        fn=refresh_files_tab,
+        inputs=[files_page_state, output_path_input],
+        outputs=files_tab_outputs,
+        show_progress="hidden"
+    )
+
+    run_event.then(
+        fn=reset_files_tab_to_first_page,
+        inputs=[output_path_input],
+        outputs=files_tab_outputs,
+        show_progress="hidden"
+    )
+
+    demo.load(
+        fn=reset_files_tab_to_first_page,
+        inputs=[output_path_input],
+        outputs=files_tab_outputs,
         show_progress="hidden"
     )
 

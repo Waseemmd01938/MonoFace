@@ -168,3 +168,35 @@
 	font-size: 0.75rem;
 	text-transform: uppercase;
 }
+
+:root:root:root:root .monoface-files-list
+{
+	max-width: 48rem;
+	width: 100%;
+	margin: 0 auto;
+}
+
+:root:root:root:root .monoface-file-card
+{
+	width: 100%;
+}
+
+:root:root:root:root .monoface-file-preview .image-frame
+{
+	background-image: none;
+	background: var(--background-fill-secondary);
+	height: 22.5rem;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+:root:root:root:root .monoface-file-preview .image-frame > img,
+:root:root:root:root .monoface-file-preview img,
+:root:root:root:root .monoface-file-preview video
+{
+	width: 100%;
+	height: 100%;
+	max-height: 22.5rem;
+	object-fit: contain !important;
+}
